@@ -8,10 +8,13 @@ O certificado TLS é um certificado de servidor próprio: o da TSA tem só a EKU
 e não serve para TLS.
 
     FED_TSA_KEY=data/tsa/tsa.key FED_TSA_CERT=data/tsa/tsa.pem FED_TSA_STATE=data/tsa/state \\
-    FED_TSA_KEY_PASSPHRASE=... \\
+    FED_TSA_CHAIN=data/tsa/chain.pem FED_TSA_KEY_PASSPHRASE=... \\
     uvicorn --factory src.tsa.service:app_from_env --no-access-log \\
         --ssl-keyfile data/tsa/tls.key --ssl-certfile data/tsa/tls.pem \\
-        --ssl-ca-certs data/ca/ca.cert.pem --ssl-cert-reqs 2
+        --ssl-ca-certs data/tsa/root.cert.pem --ssl-cert-reqs 2
+
+`FED_TSA_CHAIN` (intermédia da CA) vai dentro de cada token, para que se verifique
+só com a raiz.
 
 A TSA só vê um hash: nunca o conteúdo nem a identidade de quem reporta.
 """

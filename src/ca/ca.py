@@ -1,7 +1,22 @@
-"""CA privada da federação (módulo offline).
+"""CA privada da federação.
+
+Não tem interface de linha de comandos: é usada através desta API pelo serviço
+online da CA, que por sua vez só é chamado pelas restantes entidades (o
+Coordinator, no caso dos membros).
+
+Hierarquia de dois níveis:
+- raiz (autoassinada, pathLen=1): só assina a intermédia; a sua chave só é
+  decifrada quando a intermédia ainda não existe e pode depois ser retirada
+  do dispositivo (raiz offline);
+- intermédia de emissão (pathLen=0): assina todos os certificados finais e as
+  CRLs; é a única chave privada que o serviço online mantém em memória.
+
+`CertificateAuthority.bootstrap` é idempotente: cria apenas o que falta (raiz,
+intermédia, certificado TLS da própria CA) e falha fechada perante qualquer
+estado inconsistente, sem regenerar nada por iniciativa própria.
 
 Responsabilidades (ver plano, secção 4 e passo 2):
-- gerar a raiz autoassinada;
+- gerar a raiz e a intermédia;
 - assinar CSRs de servidores (Kafka, Coordinator, Arbiter, Gateway), da TSA
   (extensão timeStamping) e certificados de login de membros (clientAuth);
 - assinar CRLs (RFC 5280) com cRLNumber crescente e nextUpdate;
@@ -13,24 +28,23 @@ O assunto (subject) e as extensões dos certificados são decididos pela CA,
 nunca copiados do CSR; do CSR só se aproveita a chave pública, depois de
 verificada a prova de posse (assinatura do CSR).
 
-Requer cryptography >= 42.
+Requer cryptography >= 43 (x509.verification).
 """
 
 from __future__ import annotations
 
-import argparse
-import getpass
 import hashlib
 import ipaddress
 import json
 import os
-import sys
+import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
 from cryptography import x509
+from cryptography.x509 import verification
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
@@ -38,13 +52,22 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 ROOT_VALIDITY_DAYS = 3650
+ISSUING_VALIDITY_DAYS = 1825
 LEAF_VALIDITY_DAYS = 365
 CRL_VALIDITY_DAYS = 30
 CLOCK_SKEW = timedelta(minutes=5)
+MIN_RSA_BITS = 3072  # igual ao crypto.py; abaixo disto o CSR é recusado
 
-KEY_FILE = "ca.key.pem"
-CERT_FILE = "ca.cert.pem"
+ROOT_KEY_FILE = "root.key.pem"
+ROOT_CERT_FILE = "root.cert.pem"
+ISSUING_KEY_FILE = "issuing.key.pem"
+ISSUING_CERT_FILE = "issuing.cert.pem"
+TLS_KEY_FILE = "tls.key.pem"
+TLS_CERT_FILE = "tls.cert.pem"
 STATE_FILE = "ca_state.json"
+TLS_KIND = "ca-tls"  # tipo, no estado, do certificado TLS da própria CA
+MEMBER_URI_PREFIX = "urn:fed:member:"  # SAN dos certificados de membro
+_MEMBER_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 REVOCATION_REASONS = {
     "unspecified": None,  # RFC 5280: omitir a extensão
@@ -113,7 +136,7 @@ def generate_csr(common_name: str, private_key=None):
     return private_key, csr
 
 
-def _validate_csr(csr: x509.CertificateSigningRequest):
+def validate_csr(csr: x509.CertificateSigningRequest):
     """Verifica a prova de posse do CSR e a robustez da chave. Devolve a chave pública."""
     if not csr.is_signature_valid:
         raise CSRError("Assinatura do CSR inválida (sem prova de posse da chave privada).")
@@ -125,40 +148,130 @@ def _validate_csr(csr: x509.CertificateSigningRequest):
             raise CSRError(f"Curva elíptica não aceite: {pub.curve.name}.")
         return pub
     if isinstance(pub, rsa.RSAPublicKey):
-        if pub.key_size < 2048:
-            raise CSRError("Chave RSA com menos de 2048 bits.")
+        if pub.key_size < MIN_RSA_BITS:
+            raise CSRError(f"Chave RSA com menos de {MIN_RSA_BITS} bits.")
         return pub
-    raise CSRError("Tipo de chave não suportado (aceites: Ed25519, ECDSA P-256/P-384, RSA >= 2048).")
+    raise CSRError(f"Tipo de chave não suportado (aceites: Ed25519, ECDSA P-256/P-384, RSA >= {MIN_RSA_BITS}).")
 
 
 # --- Verificação (usada pelos outros serviços) ---
+#
+# A validação de caminho (RFC 5280) é a da própria biblioteca (cryptography.x509.verification):
+# cadeia folha → intermédia → raiz, pathLen, KeyUsage, EKU, validade, extensões críticas e SAN.
+# Não se reimplementa: aqui só se acrescentam as regras da federação (OU, member_id).
 
-def verify_certificate(cert: x509.Certificate, ca_cert: x509.Certificate,
-                       now: Optional[datetime] = None) -> None:
-    """Confirma que `cert` foi emitido diretamente por `ca_cert` e está dentro da validade."""
-    now = now or _now()
+def _member_uri(member_id: str) -> str:
+    return f"{MEMBER_URI_PREFIX}{member_id}"
+
+
+def _check_root(root_cert: x509.Certificate) -> None:
+    """Só a raiz (autoassinada e CA) é âncora de confiança.
+
+    A `verification.Store` aceitaria qualquer certificado como âncora, incluindo a
+    intermédia; isso validaria cadeias que não chegam à raiz.
+    """
     try:
-        cert.verify_directly_issued_by(ca_cert)
-    except (ValueError, TypeError, InvalidSignature) as exc:
-        raise CAError(f"Certificado não emitido por esta CA: {exc}") from exc
-    if now < cert.not_valid_before_utc:
-        raise CAError("Certificado ainda não é válido.")
-    if now > cert.not_valid_after_utc:
-        raise CAError("Certificado expirado.")
+        root_cert.verify_directly_issued_by(root_cert)
+        bc = root_cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+    except (ValueError, TypeError, InvalidSignature, x509.ExtensionNotFound) as exc:
+        raise CAError("A âncora de confiança tem de ser a raiz autoassinada.") from exc
+    if not bc.ca:
+        raise CAError("A âncora de confiança tem de ser um certificado de CA.")
 
 
-def verify_crl(crl: x509.CertificateRevocationList, ca_cert: x509.Certificate,
-               now: Optional[datetime] = None, previous_number: Optional[int] = None
-               ) -> x509.CertificateRevocationList:
-    """Valida uma CRL: assinatura da CA, emissor, nextUpdate e cRLNumber.
+def _policy(root_cert: x509.Certificate, now: Optional[datetime]) -> verification.PolicyBuilder:
+    _check_root(root_cert)
+    return (verification.PolicyBuilder()
+            .store(verification.Store([root_cert]))
+            .time(now or _now()))
+
+
+def verify_member_certificate(cert: x509.Certificate, root_cert: x509.Certificate,
+                              intermediates: list[x509.Certificate],
+                              now: Optional[datetime] = None) -> str:
+    """Valida um certificado de login de membro até à raiz e devolve o member_id.
+
+    Exige EKU clientAuth (verificador de cliente da biblioteca), OU=members e um SAN
+    `urn:fed:member:<id>` igual ao CN.
+    """
+    try:
+        verified = _policy(root_cert, now).build_client_verifier().verify(cert, intermediates)
+    except verification.VerificationError as exc:
+        raise CAError(f"Certificado de membro inválido: {exc}") from exc
+    units = [a.value for a in cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)]
+    cns = [a.value for a in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
+    if units != ["members"] or len(cns) != 1:
+        raise CAError("Não é um certificado de login de membro (OU/CN).")
+    member_id = cns[0]
+    uris = [g.value for g in (verified.subjects or [])
+            if isinstance(g, x509.UniformResourceIdentifier)]
+    if uris != [_member_uri(member_id)] or not _MEMBER_ID_RE.fullmatch(member_id):
+        raise CAError("SAN do certificado de membro não corresponde ao member_id.")
+    return member_id
+
+
+def verify_server_certificate(cert: x509.Certificate, root_cert: x509.Certificate,
+                              intermediates: list[x509.Certificate], host: str,
+                              now: Optional[datetime] = None) -> None:
+    """Valida um certificado de servidor até à raiz para o nome `host` (DNS ou IP).
+
+    Exige EKU serverAuth e que `host` conste do SAN.
+    """
+    try:
+        subject: x509.GeneralName = x509.IPAddress(ipaddress.ip_address(host))
+    except ValueError:
+        subject = x509.DNSName(host)
+    try:
+        _policy(root_cert, now).build_server_verifier(subject).verify(cert, intermediates)
+    except (verification.VerificationError, ValueError) as exc:
+        raise CAError(f"Certificado de servidor inválido para {host}: {exc}") from exc
+
+
+def verify_service_certificate(cert: x509.Certificate, root_cert: x509.Certificate,
+                               intermediates: list[x509.Certificate], allowed: set[str],
+                               now: Optional[datetime] = None) -> str:
+    """Valida o certificado de um serviço que se liga como cliente TLS e devolve o seu nome.
+
+    Exige EKU clientAuth (verificador de cliente da biblioteca), OU=servers e um CN que esteja
+    em `allowed` (ex.: {"coordinator"} para pedir certificados de membro).
+    """
+    try:
+        _policy(root_cert, now).build_client_verifier().verify(cert, intermediates)
+    except verification.VerificationError as exc:
+        raise CAError(f"Certificado de serviço inválido: {exc}") from exc
+    units = [a.value for a in cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)]
+    cns = [a.value for a in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
+    if units != ["servers"] or len(cns) != 1 or cns[0] not in allowed:
+        raise CAError("Serviço não autorizado para este pedido.")
+    return cns[0]
+
+
+def verify_crl(crl: x509.CertificateRevocationList, root_cert: x509.Certificate,
+               issuing_cert: x509.Certificate, now: Optional[datetime] = None,
+               previous_number: Optional[int] = None) -> x509.CertificateRevocationList:
+    """Valida uma CRL assinada pela intermédia.
+
+    1. A intermédia foi emitida pela raiz, é CA com cRLSign e está (tal como a raiz) válida.
+    2. Emissor, assinatura, lastUpdate não futuro, nextUpdate não ultrapassado, cRLNumber.
 
     `previous_number` é o cRLNumber da última CRL aceite; uma CRL com número igual ou
     inferior é recusada (antiga ou repetida). Os servidores devem guardar o último número.
     """
     now = now or _now()
-    if crl.issuer != ca_cert.subject:
+    try:
+        issuing_cert.verify_directly_issued_by(root_cert)
+        bc = issuing_cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+        ku = issuing_cert.extensions.get_extension_for_class(x509.KeyUsage).value
+    except (ValueError, TypeError, InvalidSignature, x509.ExtensionNotFound) as exc:
+        raise CRLError(f"Intermédia não emitida por esta raiz ou mal formada: {exc}") from exc
+    if not bc.ca or not ku.crl_sign:
+        raise CRLError("A intermédia não está autorizada a assinar CRLs.")
+    for cert, what in ((root_cert, "raiz"), (issuing_cert, "intermédia")):
+        if not (cert.not_valid_before_utc - CLOCK_SKEW <= now <= cert.not_valid_after_utc):
+            raise CRLError(f"Certificado da {what} fora da validade.")
+    if crl.issuer != issuing_cert.subject:
         raise CRLError("CRL de outro emissor.")
-    if not crl.is_signature_valid(ca_cert.public_key()):
+    if not crl.is_signature_valid(issuing_cert.public_key()):
         raise CRLError("Assinatura da CRL inválida.")
     if crl.last_update_utc > now + CLOCK_SKEW:
         raise CRLError("CRL com data de emissão no futuro.")
@@ -184,91 +297,280 @@ def crl_contains(crl: x509.CertificateRevocationList, serial: int) -> bool:
 
 # --- PKCS12 (Kafka) ---
 
-def to_pkcs12(private_key, cert: x509.Certificate, ca_cert: x509.Certificate,
+def to_pkcs12(private_key, cert: x509.Certificate, chain: list[x509.Certificate],
               password: str, name: str) -> bytes:
-    """Keystore PKCS12 (chave, certificado e cadeia) para o broker Kafka."""
+    """Keystore PKCS12 (chave, certificado e cadeia [intermédia, raiz]) para o broker Kafka."""
+    if not chain:
+        raise CAError("A keystore precisa da cadeia (pelo menos a intermédia).")
     return pkcs12.serialize_key_and_certificates(
-        name.encode("utf-8"), private_key, cert, [ca_cert],
+        name.encode("utf-8"), private_key, cert, list(chain),
         serialization.BestAvailableEncryption(password.encode("utf-8")),
     )
 
 
-def to_truststore(ca_cert: x509.Certificate, password: str, name: str = "federation-ca") -> bytes:
+def to_truststore(root_cert: x509.Certificate, password: str, name: str = "federation-ca") -> bytes:
     """Truststore PKCS12 só com a raiz da CA (formato lido pelo Java)."""
-    entry = pkcs12.PKCS12Certificate(ca_cert, name.encode("utf-8"))
+    if root_cert.issuer != root_cert.subject:
+        raise CAError("A truststore só leva a raiz (certificado autoassinado).")
+    entry = pkcs12.PKCS12Certificate(root_cert, name.encode("utf-8"))
     return pkcs12.serialize_java_truststore(
         [entry], serialization.BestAvailableEncryption(password.encode("utf-8"))
     )
 
 
+# --- Auxiliares da hierarquia ---
+
+def _ca_key_usage() -> x509.KeyUsage:
+    """KeyUsage das CAs (raiz e intermédia): só assinar certificados e CRLs."""
+    return x509.KeyUsage(
+        digital_signature=False, content_commitment=False, key_encipherment=False,
+        data_encipherment=False, key_agreement=False, key_cert_sign=True,
+        crl_sign=True, encipher_only=False, decipher_only=False)
+
+
+def _spki(public_key) -> bytes:
+    return public_key.public_bytes(serialization.Encoding.DER,
+                                   serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def _key_matches(key, cert: x509.Certificate) -> bool:
+    return _spki(key.public_key()) == _spki(cert.public_key())
+
+
+def _write_key(path: Path, key, passphrase: str) -> None:
+    """Chave privada em PKCS8 cifrada com a passphrase, permissões 0600."""
+    _write_private(path, key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.BestAvailableEncryption(passphrase.encode("utf-8"))))
+
+
+def _read_key(path: Path, passphrase: str):
+    try:
+        return serialization.load_pem_private_key(path.read_bytes(),
+                                                  password=passphrase.encode("utf-8"))
+    except (ValueError, TypeError) as exc:
+        raise CAError(f"Não foi possível abrir {path.name} "
+                      "(passphrase errada ou ficheiro corrompido).") from exc
+
+
+def _read_cert(path: Path) -> x509.Certificate:
+    try:
+        return x509.load_pem_x509_certificate(path.read_bytes())
+    except ValueError as exc:
+        raise CAError(f"Certificado {path.name} corrompido.") from exc
+
+
+def _write_cert(path: Path, cert: x509.Certificate) -> None:
+    path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+
+
+def _build_sans(dns_names, ip_addresses) -> list[x509.GeneralName]:
+    sans: list[x509.GeneralName] = [x509.DNSName(n) for n in (dns_names or [])]
+    try:
+        sans += [x509.IPAddress(ipaddress.ip_address(i)) for i in (ip_addresses or [])]
+    except ValueError as exc:
+        raise CAError(f"Endereço IP inválido: {exc}") from exc
+    if not sans:
+        raise CAError("Um certificado de servidor precisa de pelo menos um DNS ou IP no SAN.")
+    return sans
+
+
+def _make_root(organization: str, days: int, now: datetime):
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, organization),
+        x509.NameAttribute(NameOID.COMMON_NAME, f"{organization} Root CA"),
+    ])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name).issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - CLOCK_SKEW)
+        .not_valid_after(now + timedelta(days=days))
+        # pathLen=1: permite exatamente uma CA (a intermédia) abaixo da raiz.
+        .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+        .add_extension(_ca_key_usage(), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    return key, cert
+
+
+def _make_issuing(root_key, root_cert: x509.Certificate, days: int, now: datetime):
+    key = ec.generate_private_key(ec.SECP256R1())
+    org = root_cert.subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)[0].value
+    not_after = min(now + timedelta(days=days), root_cert.not_valid_after_utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, org),
+            x509.NameAttribute(NameOID.COMMON_NAME, f"{org} Issuing CA"),
+        ]))
+        .issuer_name(root_cert.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - CLOCK_SKEW).not_valid_after(not_after)
+        # pathLen=0: a intermédia só emite certificados finais, nunca outras CAs.
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(_ca_key_usage(), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(root_cert.public_key()),
+                       critical=False)
+        .sign(root_key, hashes.SHA256())
+    )
+    return key, cert
+
+
+def _check_valid(cert: x509.Certificate, what: str, now: datetime) -> None:
+    if now > cert.not_valid_after_utc:
+        raise CAError(f"{what} expirou em {_iso(cert.not_valid_after_utc)}; renovar manualmente.")
+    if now + CLOCK_SKEW < cert.not_valid_before_utc:
+        raise CAError(f"{what} ainda não é válido (relógio errado?).")
+
+
 # --- A CA ---
 
 class CertificateAuthority:
-    """CA privada com estado persistido (certificados emitidos, revogados, cRLNumber)."""
+    """CA privada com estado persistido (certificados emitidos, revogados, cRLNumber).
 
-    def __init__(self, directory: Path, key, cert: x509.Certificate, state: dict):
+    Depois do arranque, o objeto só guarda a chave privada da intermédia (`key`), o
+    certificado da intermédia (`cert`, emissor de tudo) e o da raiz (`root_cert`).
+    """
+
+    def __init__(self, directory: Path, key, cert: x509.Certificate,
+                 root_cert: x509.Certificate, state: dict):
         self.directory = Path(directory)
         self.key = key
         self.cert = cert
+        self.root_cert = root_cert
         self._state = state
 
-    # criação e carregamento
+    # arranque
 
     @classmethod
-    def init(cls, directory, passphrase: str, common_name: str = "Federation Root CA",
-             organization: str = "Federation", validity_days: int = ROOT_VALIDITY_DAYS,
-             now: Optional[datetime] = None) -> "CertificateAuthority":
-        """Gera a raiz autoassinada. A chave fica cifrada em disco com a passphrase."""
+    def bootstrap(cls, directory, passphrase: str, *,
+                  tls_dns: Optional[list[str]] = None, tls_ips: Optional[list[str]] = None,
+                  organization: str = "Federation",
+                  root_days: int = ROOT_VALIDITY_DAYS, issuing_days: int = ISSUING_VALIDITY_DAYS,
+                  now: Optional[datetime] = None) -> "CertificateAuthority":
+        """Arranque idempotente: cria só o que falta e devolve a CA pronta a emitir.
+
+        1. Raiz: criada apenas se a pasta estiver vazia.
+        2. Intermédia: criada (com a chave da raiz) se faltar e ainda não houver
+           certificados emitidos; caso contrário, erro.
+        3. Certificado TLS da CA: emitido pela intermédia se faltar, se tiver
+           expirado ou se não tiver sido emitido pela intermédia atual.
+
+        Qualquer estado parcial ou inconsistente dá CAError sem alterar nada.
+        `tls_dns`/`tls_ips` só são usados quando o certificado TLS é (re)emitido;
+        por omissão, localhost e 127.0.0.1.
+        """
         if not passphrase:
-            raise CAError("A chave da CA tem de ser protegida por uma passphrase.")
+            raise CAError("As chaves da CA têm de ser protegidas por uma passphrase.")
+        if tls_dns is None and tls_ips is None:
+            tls_dns, tls_ips = ["localhost"], ["127.0.0.1"]
+        sans = _build_sans(tls_dns, tls_ips)  # valida já, antes de criar o que quer que seja
+        now = now or _now()
         directory = Path(directory)
-        if (directory / KEY_FILE).exists() or (directory / CERT_FILE).exists():
-            raise CAError(f"Já existe uma CA em {directory}; não é sobrescrita.")
         directory.mkdir(parents=True, exist_ok=True)
         os.chmod(directory, 0o700)
+        p = {name: directory / name for name in (
+            ROOT_KEY_FILE, ROOT_CERT_FILE, ISSUING_KEY_FILE, ISSUING_CERT_FILE,
+            TLS_KEY_FILE, TLS_CERT_FILE, STATE_FILE)}
+        has = {name: path.exists() for name, path in p.items()}
 
-        now = now or _now()
-        key = ec.generate_private_key(ec.SECP256R1())
-        name = x509.Name([
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, organization),
-            x509.NameAttribute(NameOID.COMMON_NAME, common_name),
-        ])
-        cert = (
-            x509.CertificateBuilder()
-            .subject_name(name).issuer_name(name)
-            .public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - CLOCK_SKEW)
-            .not_valid_after(now + timedelta(days=validity_days))
-            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-            .add_extension(x509.KeyUsage(
-                digital_signature=False, content_commitment=False, key_encipherment=False,
-                data_encipherment=False, key_agreement=False, key_cert_sign=True,
-                crl_sign=True, encipher_only=False, decipher_only=False), critical=True)
-            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
-            .sign(key, hashes.SHA256())
-        )
-        _write_private(directory / KEY_FILE, key.private_bytes(
-            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-            serialization.BestAvailableEncryption(passphrase.encode("utf-8"))))
-        (directory / CERT_FILE).write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-        ca = cls(directory, key, cert, {"version": 1, "crl_number": 0, "issued": {}, "revoked": {}})
-        ca._save()
-        return ca
+        # Pares chave/certificado: só a chave da raiz pode faltar (raiz retirada para offline).
+        if has[ROOT_KEY_FILE] and not has[ROOT_CERT_FILE]:
+            raise CAError("Estado inconsistente: existe root.key.pem sem root.cert.pem.")
+        for k, c in ((ISSUING_KEY_FILE, ISSUING_CERT_FILE), (TLS_KEY_FILE, TLS_CERT_FILE)):
+            if has[k] != has[c]:
+                raise CAError(f"Estado inconsistente: {k} e {c} têm de existir os dois ou nenhum.")
 
-    @classmethod
-    def load(cls, directory, passphrase: str) -> "CertificateAuthority":
-        directory = Path(directory)
+        # 1. Raiz
+        if not has[ROOT_CERT_FILE]:
+            if any(has.values()):
+                raise CAError("Estado inconsistente: há ficheiros da CA mas falta root.cert.pem.")
+            root_key, root_cert = _make_root(organization, root_days, now)
+            _write_key(p[ROOT_KEY_FILE], root_key, passphrase)
+            _write_cert(p[ROOT_CERT_FILE], root_cert)
+            del root_key
+            # O estado é criado logo a seguir à raiz: se o arranque for interrompido
+            # antes da intermédia, o próximo arranque ainda a pode criar.
+            state = {"version": 2, "crl_number": 0, "issued": {}, "revoked": {}}
+            ca = cls(directory, None, None, root_cert, state)
+            ca._save()
+            has[ROOT_KEY_FILE] = has[STATE_FILE] = True
+        root_cert = _read_cert(p[ROOT_CERT_FILE])
         try:
-            key = serialization.load_pem_private_key(
-                (directory / KEY_FILE).read_bytes(), password=passphrase.encode("utf-8"))
-            cert = x509.load_pem_x509_certificate((directory / CERT_FILE).read_bytes())
-            state = json.loads((directory / STATE_FILE).read_text())
-        except FileNotFoundError as exc:
-            raise CAError(f"CA incompleta ou inexistente em {directory}: {exc.filename}") from exc
-        except (ValueError, TypeError) as exc:
-            raise CAError("Não foi possível abrir a chave da CA (passphrase errada ou ficheiro corrompido).") from exc
-        return cls(directory, key, cert, state)
+            root_cert.verify_directly_issued_by(root_cert)
+            bc = root_cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+        except (ValueError, TypeError, InvalidSignature, x509.ExtensionNotFound) as exc:
+            raise CAError(f"root.cert.pem não é uma raiz autoassinada válida: {exc}") from exc
+        if not bc.ca:
+            raise CAError("root.cert.pem não é um certificado de CA.")
+        _check_valid(root_cert, "O certificado da raiz", now)
+
+        if not has[STATE_FILE]:
+            raise CAError("Estado inconsistente: falta ca_state.json (emitidos, revogados, "
+                          "cRLNumber); não é recriado para não perder revogações.")
+        try:
+            state = json.loads(p[STATE_FILE].read_text())
+        except ValueError as exc:
+            raise CAError("ca_state.json corrompido.") from exc
+
+        # 2. Intermédia
+        if not has[ISSUING_CERT_FILE]:
+            issued = [s for s, info in state["issued"].items() if info.get("kind") != TLS_KIND]
+            if issued:
+                raise CAError(
+                    f"Falta a intermédia mas já foram emitidos {len(issued)} certificados: "
+                    "uma intermédia nova não os validaria nem às CRLs. Repor a intermédia original.")
+            if not has[ROOT_KEY_FILE]:
+                raise CAError("Falta a intermédia e root.key.pem não está presente: "
+                              "trazer a chave da raiz para a recriar.")
+            root_key = _read_key(p[ROOT_KEY_FILE], passphrase)
+            if not _key_matches(root_key, root_cert):
+                raise CAError("root.key.pem não corresponde a root.cert.pem.")
+            issuing_key, issuing_cert = _make_issuing(root_key, root_cert, issuing_days, now)
+            del root_key  # a chave da raiz não sai desta função
+            _write_key(p[ISSUING_KEY_FILE], issuing_key, passphrase)
+            _write_cert(p[ISSUING_CERT_FILE], issuing_cert)
+        else:
+            issuing_cert = _read_cert(p[ISSUING_CERT_FILE])
+            try:
+                issuing_cert.verify_directly_issued_by(root_cert)
+            except (ValueError, TypeError, InvalidSignature) as exc:
+                raise CAError("issuing.cert.pem não foi emitido por esta raiz.") from exc
+            issuing_key = _read_key(p[ISSUING_KEY_FILE], passphrase)
+            if not _key_matches(issuing_key, issuing_cert):
+                raise CAError("issuing.key.pem não corresponde a issuing.cert.pem.")
+        _check_valid(issuing_cert, "O certificado da intermédia", now)
+
+        ca = cls(directory, issuing_key, issuing_cert, root_cert, state)
+
+        # 3. Certificado TLS da própria CA
+        reissue = not has[TLS_CERT_FILE]
+        if not reissue:
+            tls_cert = _read_cert(p[TLS_CERT_FILE])
+            tls_key = _read_key(p[TLS_KEY_FILE], passphrase)
+            if not _key_matches(tls_key, tls_cert):
+                raise CAError("tls.key.pem não corresponde a tls.cert.pem.")
+            try:
+                tls_cert.verify_directly_issued_by(issuing_cert)
+                reissue = now > tls_cert.not_valid_after_utc
+            except (ValueError, TypeError, InvalidSignature):
+                reissue = True  # emitido por uma intermédia anterior
+        if reissue:
+            tls_key, csr = generate_csr("ca")
+            tls_cert = ca._issue(
+                csr, "ca", TLS_KIND, "servers", ca._signature_only_usage(),
+                [(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False),
+                 (x509.SubjectAlternativeName(sans), False)],
+                LEAF_VALIDITY_DAYS, now)
+            _write_key(p[TLS_KEY_FILE], tls_key, passphrase)
+            _write_cert(p[TLS_CERT_FILE], tls_cert)
+        return ca
 
     def _save(self) -> None:
         """Escrita atómica do estado."""
@@ -279,7 +581,13 @@ class CertificateAuthority:
 
     @property
     def fingerprint(self) -> str:
-        return fingerprint(self.cert)
+        """Impressão digital da raiz (a que se confirma fora de banda)."""
+        return fingerprint(self.root_cert)
+
+    @property
+    def chain(self) -> list[x509.Certificate]:
+        """Cadeia a enviar junto de um certificado emitido: [intermédia, raiz]."""
+        return [self.cert, self.root_cert]
 
     @property
     def organization(self) -> str:
@@ -291,11 +599,11 @@ class CertificateAuthority:
     def _issue(self, csr: x509.CertificateSigningRequest, common_name: str, kind: str,
                unit: str, usage: x509.KeyUsage, extensions: list, days: int,
                now: Optional[datetime]) -> x509.Certificate:
-        pub = _validate_csr(csr)
+        pub = validate_csr(csr)
         now = now or _now()
         not_after = min(now + timedelta(days=days), self.cert.not_valid_after_utc)
         if not_after <= now:
-            raise CAError("A raiz da CA expirou; não pode emitir novos certificados.")
+            raise CAError("A intermédia expirou; não pode emitir novos certificados.")
         subject = x509.Name([
             x509.NameAttribute(NameOID.ORGANIZATION_NAME, self.organization),
             x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, unit),
@@ -334,17 +642,16 @@ class CertificateAuthority:
                           dns_names: list[str] | None = None, ip_addresses: list[str] | None = None,
                           days: int = LEAF_VALIDITY_DAYS, now: Optional[datetime] = None
                           ) -> x509.Certificate:
-        """Certificado TLS de servidor (Kafka, Coordinator, Arbiter, Gateway). SAN decidido pela CA."""
-        sans: list[x509.GeneralName] = [x509.DNSName(n) for n in (dns_names or [])]
-        try:
-            sans += [x509.IPAddress(ipaddress.ip_address(i)) for i in (ip_addresses or [])]
-        except ValueError as exc:
-            raise CAError(f"Endereço IP inválido: {exc}") from exc
-        if not sans:
-            raise CAError("Um certificado de servidor precisa de pelo menos um DNS ou IP no SAN.")
+        """Certificado TLS de serviço (Kafka, Coordinator, Arbiter, Gateway, TLS da TSA).
+
+        Serve de servidor e de cliente TLS (serverAuth + clientAuth): os serviços também se
+        ligam uns aos outros por mTLS. Nunca passa por membro (OU=servers). SAN decidido pela CA.
+        """
+        sans = _build_sans(dns_names, ip_addresses)
         return self._issue(
             csr, common_name, "server", "servers", self._signature_only_usage(),
-            [(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False),
+            [(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH,
+                                     ExtendedKeyUsageOID.CLIENT_AUTH]), False),
              (x509.SubjectAlternativeName(sans), False)],
             days, now)
 
@@ -366,17 +673,34 @@ class CertificateAuthority:
                           ) -> x509.Certificate:
         """Certificado de login de um membro (mTLS com o Coordinator, o Arbiter e o Kafka).
 
-        O CN é o member_id escolhido pelo Coordinator, nunca o do CSR. Serve só para login:
+        O CN é o member_id escolhido pelo Coordinator, nunca o do CSR, repetido no SAN como
+        `urn:fed:member:<member_id>`. Serve só para login:
         não é usado para publicar (a publicação usa pk_E e credenciais de lote).
+        A chave tem de ser Ed25519 (sk_login); qualquer outro tipo é recusado.
         """
-        if not member_id or member_id != member_id.strip() or len(member_id) > 64 or not member_id.isprintable():
-            raise CAError("member_id inválido (vazio, com espaços nas pontas, não imprimível ou > 64).")
+        if not isinstance(member_id, str) or not _MEMBER_ID_RE.fullmatch(member_id):
+            raise CAError("member_id inválido (só [A-Za-z0-9._-], 1 a 64 caracteres).")
+        if not isinstance(csr.public_key(), ed25519.Ed25519PublicKey):
+            raise CSRError("O certificado de login de membro exige uma chave Ed25519.")
         return self._issue(
             csr, member_id, "member", "members", self._signature_only_usage(),
-            [(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), False)],
+            [(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), False),
+             # O verificador de cliente RFC 5280 exige SAN; o URI repete o member_id.
+             (x509.SubjectAlternativeName([x509.UniformResourceIdentifier(_member_uri(member_id))]),
+              False)],
             days, now)
 
     # revogação e CRL
+
+    def issued_kind(self, serial: int) -> Optional[str]:
+        """Tipo ("member", "server", "tsa", "ca-tls") de um serial emitido, ou None."""
+        info = self._state["issued"].get(serial_to_hex(serial))
+        return info["kind"] if info else None
+
+    def service_claimed(self, name: str) -> bool:
+        """True se já foi emitido algum certificado de serviço com este nome (TOFU)."""
+        return any(info["subject"] == name and info["kind"] in ("server", "tsa")
+                   for info in self._state["issued"].values())
 
     def is_revoked(self, serial: int) -> bool:
         return serial_to_hex(serial) in self._state["revoked"]
@@ -421,144 +745,3 @@ class CertificateAuthority:
         self._state["crl_number"] = number
         self._save()
         return crl
-
-
-# --- Interface de linha de comandos ---
-
-def _passphrase(confirm: bool = False) -> str:
-    env = os.environ.get("FED_CA_PASSPHRASE")
-    if env:
-        return env
-    pw = getpass.getpass("Passphrase da CA: ")
-    if confirm and getpass.getpass("Repetir passphrase: ") != pw:
-        raise CAError("As passphrases não coincidem.")
-    return pw
-
-
-def _load_csr(path: str) -> x509.CertificateSigningRequest:
-    try:
-        return x509.load_pem_x509_csr(Path(path).read_bytes())
-    except (OSError, ValueError) as exc:
-        raise CSRError(f"Não foi possível ler o CSR {path}: {exc}") from exc
-
-
-def _pem(cert) -> bytes:
-    return cert.public_bytes(serialization.Encoding.PEM)
-
-
-def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="ca", description="CA privada da federação (offline).")
-    p.add_argument("--dir", default="data/ca", help="pasta da CA (por omissão data/ca)")
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    s = sub.add_parser("init", help="gera a raiz autoassinada")
-    s.add_argument("--name", default="Federation Root CA")
-    s.add_argument("--org", default="Federation")
-    s.add_argument("--days", type=int, default=ROOT_VALIDITY_DAYS)
-
-    s = sub.add_parser("gen-csr", help="gera chave privada (0600) e CSR para um serviço")
-    s.add_argument("--cn", required=True)
-    s.add_argument("--key-out", required=True)
-    s.add_argument("--csr-out", required=True)
-    s.add_argument("--ed25519", action="store_true", help="usa Ed25519 em vez de ECDSA P-256")
-
-    s = sub.add_parser("issue-server", help="assina um CSR de servidor")
-    s.add_argument("--csr", required=True)
-    s.add_argument("--cn", required=True)
-    s.add_argument("--dns", action="append", default=[])
-    s.add_argument("--ip", action="append", default=[])
-    s.add_argument("--out", required=True)
-    s.add_argument("--days", type=int, default=LEAF_VALIDITY_DAYS)
-
-    s = sub.add_parser("issue-tsa", help="assina um CSR da TSA")
-    s.add_argument("--csr", required=True)
-    s.add_argument("--cn", required=True)
-    s.add_argument("--out", required=True)
-    s.add_argument("--days", type=int, default=LEAF_VALIDITY_DAYS)
-
-    s = sub.add_parser("issue-member", help="assina o CSR de login de um membro")
-    s.add_argument("--csr", required=True)
-    s.add_argument("--member-id", required=True)
-    s.add_argument("--out", required=True)
-    s.add_argument("--days", type=int, default=LEAF_VALIDITY_DAYS)
-
-    s = sub.add_parser("revoke", help="revoga um certificado pelo serial (hex)")
-    s.add_argument("--serial", required=True)
-    s.add_argument("--reason", default="unspecified", choices=list(REVOCATION_REASONS))
-
-    s = sub.add_parser("crl", help="assina uma nova CRL")
-    s.add_argument("--out", required=True)
-    s.add_argument("--days", type=int, default=CRL_VALIDITY_DAYS)
-
-    sub.add_parser("fingerprint", help="mostra a impressão digital SHA-256 da raiz")
-
-    s = sub.add_parser("export-pkcs12", help="keystore e truststore PKCS12 para o Kafka")
-    s.add_argument("--key", required=True, help="chave privada do serviço (PEM, sem passphrase)")
-    s.add_argument("--cert", required=True, help="certificado do serviço (PEM)")
-    s.add_argument("--keystore-out", required=True)
-    s.add_argument("--truststore-out", required=True)
-    s.add_argument("--name", default="service")
-    return p
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
-    try:
-        if args.cmd == "init":
-            ca = CertificateAuthority.init(args.dir, _passphrase(confirm=True), args.name,
-                                           args.org, args.days)
-            print(f"CA criada em {args.dir}\nImpressão digital SHA-256: {ca.fingerprint}")
-            return 0
-
-        if args.cmd == "gen-csr":
-            key = ed25519.Ed25519PrivateKey.generate() if args.ed25519 else None
-            key, csr = generate_csr(args.cn, key)
-            _write_private(Path(args.key_out), key.private_bytes(
-                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                serialization.NoEncryption()))
-            Path(args.csr_out).write_bytes(csr.public_bytes(serialization.Encoding.PEM))
-            return 0
-
-        ca = CertificateAuthority.load(args.dir, _passphrase())
-
-        if args.cmd == "issue-server":
-            cert = ca.issue_server_cert(_load_csr(args.csr), args.cn, args.dns, args.ip, args.days)
-        elif args.cmd == "issue-tsa":
-            cert = ca.issue_tsa_cert(_load_csr(args.csr), args.cn, args.days)
-        elif args.cmd == "issue-member":
-            cert = ca.issue_member_cert(_load_csr(args.csr), args.member_id, args.days)
-        elif args.cmd == "revoke":
-            try:
-                serial = int(args.serial, 16)
-            except ValueError as exc:
-                raise CAError("Serial inválido (esperado hexadecimal).") from exc
-            changed = ca.revoke(serial, args.reason)
-            print("Revogado. Gere uma CRL nova com o comando 'crl'." if changed else "Já estava revogado.")
-            return 0
-        elif args.cmd == "crl":
-            crl = ca.issue_crl(args.days)
-            Path(args.out).write_bytes(crl.public_bytes(serialization.Encoding.PEM))
-            print(f"CRL número {crl_number(crl)} escrita em {args.out}")
-            return 0
-        elif args.cmd == "fingerprint":
-            print(ca.fingerprint)
-            return 0
-        elif args.cmd == "export-pkcs12":
-            password = os.environ.get("FED_P12_PASSWORD") or getpass.getpass("Password do PKCS12: ")
-            key = serialization.load_pem_private_key(Path(args.key).read_bytes(), password=None)
-            cert = x509.load_pem_x509_certificate(Path(args.cert).read_bytes())
-            verify_certificate(cert, ca.cert)
-            Path(args.keystore_out).write_bytes(to_pkcs12(key, cert, ca.cert, password, args.name))
-            Path(args.truststore_out).write_bytes(to_truststore(ca.cert, password))
-            return 0
-
-        Path(args.out).write_bytes(_pem(cert))
-        print(f"Certificado escrito em {args.out} (serial {serial_to_hex(cert.serial_number)})")
-        return 0
-    except CAError as exc:
-        print(f"Erro: {exc}", file=sys.stderr)
-        return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

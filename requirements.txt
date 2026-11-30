@@ -1,5 +1,5 @@
 # Dependências Python. Requer também OpenSSL >= 3 no PATH (ou FED_OPENSSL) para a TSA RFC 3161.
-cryptography>=42
+cryptography>=43  # x509.verification (validação de cadeia de cliente)
 fastapi>=0.110
 uvicorn>=0.29
 pydantic>=2

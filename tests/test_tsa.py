@@ -6,15 +6,17 @@ Precisam de OpenSSL >= 3 no PATH (ou em FED_OPENSSL); sem ele são ignorados.
 import hashlib
 import subprocess
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
-from cryptography.hazmat.primitives import serialization
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from fastapi.testclient import TestClient
 
 from src.ca import ca as ca_mod
-from src.ca.ca import CertificateAuthority
+from src.ca.ca import CertificateAuthority, CSRError
 from src.tsa import tsa as tsa_mod
 from src.tsa.service import create_app
 from src.tsa.tsa import TimestampAuthority, TokenError, TSAError
@@ -33,7 +35,7 @@ def tsa_key():
 
 @pytest.fixture(scope="module")
 def ca(tmp_path_factory):
-    return CertificateAuthority.init(tmp_path_factory.mktemp("ca") / "ca", PW)
+    return CertificateAuthority.bootstrap(tmp_path_factory.mktemp("ca") / "ca", PW)
 
 
 def _write(tmp_path, key, cert, passphrase=None, name="tsa"):
@@ -46,11 +48,20 @@ def _write(tmp_path, key, cert, passphrase=None, name="tsa"):
     return key_path, cert_path
 
 
-def _make_tsa(ca, tmp_path, key, passphrase="segredo", state="state", **kw):
+def _write_chain(tmp_path, ca, name="chain"):
+    """Intermédia que emitiu o certificado da TSA (vai dentro de cada token)."""
+    path = tmp_path / f"{name}.pem"
+    path.write_bytes(ca.cert.public_bytes(serialization.Encoding.PEM))
+    return path
+
+
+def _make_tsa(ca, tmp_path, key, passphrase="segredo", state="state", chain=True, **kw):
     _, csr = ca_mod.generate_csr("tsa", key)
     cert = ca.issue_tsa_cert(csr, "tsa")
     key_path, cert_path = _write(tmp_path, key, cert, passphrase)
-    return TimestampAuthority(key_path, cert_path, tmp_path / state, passphrase=passphrase, **kw)
+    chain_path = _write_chain(tmp_path, ca, f"chain-{state}") if chain else None
+    return TimestampAuthority(key_path, cert_path, tmp_path / state, chain_path=chain_path,
+                              passphrase=passphrase, **kw)
 
 
 @pytest.fixture
@@ -67,7 +78,7 @@ def _stamp(tsa, imprint=H):
 
 def test_stamp_and_verify(tsa, ca):
     req, token = _stamp(tsa)
-    info = tsa_mod.verify_token(token, ca.cert, H, nonce=req.nonce, policy=tsa_mod.DEFAULT_POLICY_OID)
+    info = tsa_mod.verify_token(token, ca.root_cert, H, nonce=req.nonce, policy=tsa_mod.DEFAULT_POLICY_OID)
     assert info.serial == 1 and info.imprint == H and info.nonce == req.nonce
     assert info.policy == tsa_mod.DEFAULT_POLICY_OID
     assert abs(info.gen_time - tsa_mod._utcnow()) < timedelta(minutes=1)
@@ -77,7 +88,23 @@ def test_stamp_and_verify(tsa, ca):
 def test_members_verify_without_nonce(tsa, ca):
     """Membros e Arbiter não conhecem o nonce do Gateway: basta o hash e a raiz da CA."""
     _, token = _stamp(tsa)
-    assert tsa_mod.verify_token(token, ca.cert, H).serial == 1
+    assert tsa_mod.verify_token(token, ca.root_cert, H).serial == 1
+
+
+def test_intermediate_is_not_a_trust_anchor(tsa, ca):
+    """Só a raiz é âncora: passar a intermédia como raiz não verifica."""
+    _, token = _stamp(tsa)
+    with pytest.raises(TokenError):
+        tsa_mod.verify_token(token, ca.cert, H)
+
+
+def test_token_without_chain_needs_untrusted(ca, tmp_path, tsa_key):
+    """TSA sem chain_path: o token não traz a intermédia e só verifica se for dada à parte."""
+    bare = _make_tsa(ca, tmp_path, tsa_key, state="bare", chain=False)
+    _, token = _stamp(bare)
+    with pytest.raises(TokenError):
+        tsa_mod.verify_token(token, ca.root_cert, H)
+    assert tsa_mod.verify_token(token, ca.root_cert, H, untrusted=[ca.cert]).serial == 1
 
 
 def test_serials_strictly_increase(tsa):
@@ -197,10 +224,44 @@ def test_constructor_rejects_bad_setup(ca, tmp_path, tsa_key):
         TimestampAuthority(k, c, tmp_path / "s4", passphrase="certa", openssl="/nao/existe")
 
 
+def test_chain_must_start_with_tsa_issuer(ca, tmp_path, tsa_key):
+    _, csr = ca_mod.generate_csr("tsa", tsa_key)
+    k, c = _write(tmp_path, tsa_key, ca.issue_tsa_cert(csr, "tsa"), name="ch")
+    other = CertificateAuthority.bootstrap(tmp_path / "other", PW)
+    wrong = [_write_chain(tmp_path, other, "other-chain")]  # intermédia de outra CA
+    root_only = tmp_path / "root-only.pem"  # a raiz não é o emissor direto
+    root_only.write_bytes(ca.root_cert.public_bytes(serialization.Encoding.PEM))
+    garbage = tmp_path / "lixo.pem"
+    garbage.write_bytes(b"lixo")
+    for bad in (*wrong, root_only, garbage, tmp_path / "nao-existe.pem"):
+        with pytest.raises(TSAError):
+            TimestampAuthority(k, c, tmp_path / "s-ch", chain_path=bad)
+    # Cadeia completa [intermédia, raiz] também é aceite
+    full = tmp_path / "full.pem"
+    full.write_bytes(b"".join(x.public_bytes(serialization.Encoding.PEM) for x in ca.chain))
+    TimestampAuthority(k, c, tmp_path / "s-ch", chain_path=full)
+
+
 def test_weak_rsa_key_rejected(ca, tmp_path):
     weak = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    # 1.ª barreira: a CA recusa emitir.
     _, csr = ca_mod.generate_csr("tsa", weak)
-    k, c = _write(tmp_path, weak, ca.issue_tsa_cert(csr, "tsa"))
+    with pytest.raises(CSRError):
+        ca.issue_tsa_cert(csr, "tsa")
+    # 2.ª barreira (defesa em profundidade): mesmo com um certificado assinado pela CA
+    # fora das regras, a TSA recusa arrancar com RSA < 3072.
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "tsa")]))
+        .issuer_name(ca.cert.subject)
+        .public_key(weak.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5)).not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.TIME_STAMPING]), critical=True)
+        .sign(ca.key, hashes.SHA256())
+    )
+    k, c = _write(tmp_path, weak, cert)
     with pytest.raises(TSAError):
         TimestampAuthority(k, c, tmp_path / "s")
 
@@ -210,15 +271,15 @@ def test_weak_rsa_key_rejected(ca, tmp_path):
 def test_wrong_imprint_rejected(tsa, ca):
     _, token = _stamp(tsa)
     with pytest.raises(TokenError):
-        tsa_mod.verify_token(token, ca.cert, hashlib.sha256(b"outro").digest())
+        tsa_mod.verify_token(token, ca.root_cert, hashlib.sha256(b"outro").digest())
 
 
 def test_wrong_nonce_and_policy_rejected(tsa, ca):
     req, token = _stamp(tsa)
     with pytest.raises(TokenError):
-        tsa_mod.verify_token(token, ca.cert, H, nonce=req.nonce + 1)
+        tsa_mod.verify_token(token, ca.root_cert, H, nonce=req.nonce + 1)
     with pytest.raises(TokenError):
-        tsa_mod.verify_token(token, ca.cert, H, policy="1.2.3.4.2")
+        tsa_mod.verify_token(token, ca.root_cert, H, policy="1.2.3.4.2")
 
 
 def test_bad_signature_rejected(tsa, ca):
@@ -226,7 +287,7 @@ def test_bad_signature_rejected(tsa, ca):
     bad = bytearray(token)
     bad[-1] ^= 1  # último byte da assinatura RSA no SignerInfo
     with pytest.raises(TokenError):
-        tsa_mod.verify_token(bytes(bad), ca.cert, H)
+        tsa_mod.verify_token(bytes(bad), ca.root_cert, H)
 
 
 def test_tampered_tstinfo_rejected(tsa, ca):
@@ -236,41 +297,41 @@ def test_tampered_tstinfo_rejected(tsa, ca):
     forged = token.replace(H, forged_h)
     assert forged != token
     with pytest.raises(TokenError):
-        tsa_mod.verify_token(forged, ca.cert, forged_h)
+        tsa_mod.verify_token(forged, ca.root_cert, forged_h)
 
 
 def test_token_from_other_ca_rejected(tsa, tmp_path):
     _, token = _stamp(tsa)
-    other = CertificateAuthority.init(tmp_path / "other", PW)
+    other = CertificateAuthority.bootstrap(tmp_path / "other", PW)
     with pytest.raises(TokenError):
-        tsa_mod.verify_token(token, other.cert, H)
+        tsa_mod.verify_token(token, other.root_cert, H)
 
 
 def test_token_from_tsa_of_other_ca_rejected(tsa, ca, tmp_path, tsa_key):
     """Uma TSA válida mas certificada por outra CA não é aceite pela raiz da federação."""
-    other_ca = CertificateAuthority.init(tmp_path / "other", PW)
+    other_ca = CertificateAuthority.bootstrap(tmp_path / "other", PW)
     rogue = _make_tsa(other_ca, tmp_path, tsa_key, state="rogue")
     _, token = _stamp(rogue)
-    assert tsa_mod.verify_token(token, other_ca.cert, H)
+    assert tsa_mod.verify_token(token, other_ca.root_cert, H)
     with pytest.raises(TokenError):
-        tsa_mod.verify_token(token, ca.cert, H)
+        tsa_mod.verify_token(token, ca.root_cert, H)
 
 
 def test_future_token_rejected(tsa, ca):
     _, token = _stamp(tsa)
     gen = tsa_mod.parse_token(token).gen_time
     with pytest.raises(TokenError):
-        tsa_mod.verify_token(token, ca.cert, H, now=gen - timedelta(hours=1))
+        tsa_mod.verify_token(token, ca.root_cert, H, now=gen - timedelta(hours=1))
 
 
 def test_max_age(tsa, ca):
     """Prazo de disputas: 30 dias pela hora do token."""
     _, token = _stamp(tsa)
     gen = tsa_mod.parse_token(token).gen_time
-    assert tsa_mod.verify_token(token, ca.cert, H, now=gen + timedelta(days=29),
+    assert tsa_mod.verify_token(token, ca.root_cert, H, now=gen + timedelta(days=29),
                                 max_age=timedelta(days=30))
     with pytest.raises(TokenError):
-        tsa_mod.verify_token(token, ca.cert, H, now=gen + timedelta(days=31),
+        tsa_mod.verify_token(token, ca.root_cert, H, now=gen + timedelta(days=31),
                              max_age=timedelta(days=30))
 
 
@@ -285,7 +346,7 @@ def test_malformed_tokens_rejected(bad, ca):
     with pytest.raises(TokenError):
         tsa_mod.parse_token(bad)
     with pytest.raises(TokenError):
-        tsa_mod.verify_token(bad, ca.cert, H)
+        tsa_mod.verify_token(bad, ca.root_cert, H)
     with pytest.raises(TokenError):
         tsa_mod.token_from_response(bad)
 
@@ -295,7 +356,7 @@ def test_openssl_cli_accepts_reply(tsa, ca, tmp_path):
     req = tsa_mod.create_request(H)
     (tmp_path / "q.tsq").write_bytes(req.der)
     (tmp_path / "r.tsr").write_bytes(tsa.stamp(req.der))
-    (tmp_path / "ca.pem").write_bytes(ca.cert.public_bytes(serialization.Encoding.PEM))
+    (tmp_path / "ca.pem").write_bytes(ca.root_cert.public_bytes(serialization.Encoding.PEM))
     out = subprocess.run([tsa_mod.OPENSSL, "ts", "-verify", "-queryfile", str(tmp_path / "q.tsq"),
                           "-in", str(tmp_path / "r.tsr"), "-CAfile", str(tmp_path / "ca.pem")],
                          capture_output=True)
@@ -313,7 +374,7 @@ def test_service(tsa, ca):
                     headers={"Content-Type": "application/timestamp-query"})
     assert r.status_code == 200 and r.headers["content-type"] == "application/timestamp-reply"
     token = tsa_mod.token_from_response(r.content)
-    assert tsa_mod.verify_token(token, ca.cert, H, nonce=req.nonce).serial == 1
+    assert tsa_mod.verify_token(token, ca.root_cert, H, nonce=req.nonce).serial == 1
 
     assert client.post("/v1/timestamp", content=req.der,
                        headers={"Content-Type": "application/json"}).status_code == 415

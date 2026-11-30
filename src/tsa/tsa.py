@@ -10,8 +10,9 @@ A biblioteca `cryptography` não gera nem verifica tokens RFC 3161 (CMS/ASN.1), 
 
 O token liga-se ao hash (message imprint SHA-256) do envelope, calculado por quem pede; a TSA
 nunca vê mais do que esse hash. O certificado da TSA é emitido pela CA com EKU `timeStamping`
-crítica e vai dentro do token (o pedido leva certReq = TRUE), por isso o verificador só precisa
-da raiz da CA. O `openssl ts -verify` recusa signatários sem essa EKU crítica.
+crítica e vai dentro do token (o pedido leva certReq = TRUE), juntamente com a intermédia que o
+emitiu (`chain_path`), por isso o verificador só precisa da raiz da CA. O `openssl ts -verify`
+recusa signatários sem essa EKU crítica.
 
 Requer OpenSSL >= 3 (o LibreSSL do macOS não serve; usar FED_OPENSSL para indicar o binário).
 """
@@ -28,9 +29,10 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID
@@ -357,17 +359,21 @@ def openssl_available(openssl: str = OPENSSL) -> bool:
 
 # --- Verificação (membros, Gateway, Arbiter) ---
 
-def verify_token(token_der: bytes, ca_cert: x509.Certificate, imprint: bytes, *,
+def verify_token(token_der: bytes, root_cert: x509.Certificate, imprint: bytes, *,
                  nonce: Optional[int] = None, policy: Optional[str] = None,
                  now: Optional[datetime] = None, max_age: Optional[timedelta] = None,
+                 untrusted: Sequence[x509.Certificate] = (),
                  openssl: str = OPENSSL) -> TimestampToken:
     """Verifica um TimeStampToken e devolve os seus campos.
 
     1. Lê o TSTInfo e confere o hash, o nonce (se dado: o Gateway) e a política (se dada).
     2. `openssl ts -verify -token_in -digest ... -CAfile raiz -attime <hora do token>`:
-       assinatura CMS, cadeia até à raiz, EKU timeStamping crítica, atributo ESS que liga
-       o certificado do signatário, e hash. O certificado só tem de ser válido à hora do token,
-       para que um token continue verificável depois de o certificado da TSA expirar.
+       assinatura CMS, cadeia TSA → intermédia → raiz, EKU timeStamping crítica, atributo ESS
+       que liga o certificado do signatário, e hash. O certificado só tem de ser válido à hora
+       do token, para que um token continue verificável depois de o certificado da TSA expirar.
+       `root_cert` é a única âncora de confiança. Os certificados intermédios vêm dentro do
+       token (a TSA inclui-os); `untrusted` só serve para tokens que não os tragam e nunca
+       é tratado como âncora.
     3. Hora não futura e, se pedido, idade máxima (ex.: 30 dias para disputas).
     """
     now = now or _utcnow()
@@ -381,14 +387,20 @@ def verify_token(token_der: bytes, ca_cert: x509.Certificate, imprint: bytes, *,
 
     with tempfile.TemporaryDirectory(prefix="fed-tsv-") as tmp:
         token_path = Path(tmp) / "token.der"
-        ca_path = Path(tmp) / "ca.pem"
+        ca_path = Path(tmp) / "root.pem"
         token_path.write_bytes(token_der)
-        ca_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
-        proc = _run_openssl([
+        ca_path.write_bytes(root_cert.public_bytes(serialization.Encoding.PEM))
+        args = [
             "ts", "-verify", "-token_in", "-in", str(token_path),
             "-digest", imprint.hex(), "-CAfile", str(ca_path),
             "-attime", str(int(token.gen_time.timestamp())),
-        ], openssl=openssl)
+        ]
+        if untrusted:
+            untrusted_path = Path(tmp) / "untrusted.pem"
+            untrusted_path.write_bytes(b"".join(
+                c.public_bytes(serialization.Encoding.PEM) for c in untrusted))
+            args += ["-untrusted", str(untrusted_path)]
+        proc = _run_openssl(args, openssl=openssl)
     if proc.returncode != 0 or b"Verification: OK" not in proc.stdout:
         detail = (proc.stderr or proc.stdout).decode(errors="replace").strip().splitlines()
         raise TokenError("Token recusado pelo openssl ts -verify"
@@ -403,9 +415,10 @@ def verify_token(token_der: bytes, ca_cert: x509.Certificate, imprint: bytes, *,
 
 # --- A TSA ---
 
-def _config_text(serial_path: Path, cert_path: Path, key_path: Path, policy: str) -> str:
-    for p in (serial_path, cert_path, key_path):
-        if any(ch in str(p) for ch in "$\\\"'\n"):
+def _config_text(serial_path: Path, cert_path: Path, key_path: Path, policy: str,
+                 chain_path: Optional[Path] = None) -> str:
+    for p in (serial_path, cert_path, key_path, chain_path):
+        if p is not None and any(ch in str(p) for ch in "$\\\"'\n"):
             raise TSAError(f"Caminho com caracteres não suportados pela configuração do openssl: {p}")
     return f"""# Gerado por src/tsa/tsa.py; não editar à mão.
 [ tsa ]
@@ -425,7 +438,7 @@ ordering = yes
 tsa_name = yes
 ess_cert_id_chain = no
 ess_cert_id_alg = sha256
-"""
+""" + (f"certs = {chain_path}\n" if chain_path is not None else "")
 
 
 class TimestampAuthority:
@@ -437,10 +450,12 @@ class TimestampAuthority:
     Um único processo por ficheiro de serial (uvicorn sem --workers); o lock serializa os pedidos.
     """
 
-    def __init__(self, key_path, cert_path, state_dir, *, passphrase: Optional[str] = None,
+    def __init__(self, key_path, cert_path, state_dir, *, chain_path=None,
+                 passphrase: Optional[str] = None,
                  policy: str = DEFAULT_POLICY_OID, openssl: str = OPENSSL):
         self._key_path = Path(key_path).resolve()
         self._cert_path = Path(cert_path).resolve()
+        self._chain_path = Path(chain_path).resolve() if chain_path is not None else None
         self._state_dir = Path(state_dir).resolve()
         self._passphrase = passphrase
         self._openssl = openssl
@@ -469,6 +484,15 @@ class TimestampAuthority:
             raise TSAError("O certificado não tem EKU timeStamping.") from exc
         if not eku.critical or list(eku.value) != [ExtendedKeyUsageOID.TIME_STAMPING]:
             raise TSAError("O certificado tem de ter EKU timeStamping, crítica e única.")
+        if self._chain_path is not None:
+            # A cadeia vai dentro de cada token; tem de começar pelo emissor da TSA,
+            # senão os tokens não se verificariam só com a raiz.
+            try:
+                chain = x509.load_pem_x509_certificates(self._chain_path.read_bytes())
+                self.cert.verify_directly_issued_by(chain[0])
+            except (OSError, ValueError, TypeError, IndexError, InvalidSignature) as exc:
+                raise TSAError("chain_path não começa pelo emissor do certificado da TSA "
+                               f"(intermédia): {exc}") from exc
 
         self._state_dir.mkdir(parents=True, exist_ok=True)
         self._serial_path = self._state_dir / SERIAL_FILE
@@ -477,7 +501,8 @@ class TimestampAuthority:
         self.last_serial()  # falha já se o ficheiro estiver corrompido
         self._config_path = self._state_dir / CONFIG_FILE
         self._config_path.write_text(
-            _config_text(self._serial_path, self._cert_path, self._key_path, policy))
+            _config_text(self._serial_path, self._cert_path, self._key_path, policy,
+                         self._chain_path))
         self._lock = threading.Lock()
 
     def last_serial(self) -> int:
@@ -518,6 +543,7 @@ def load_from_env() -> TimestampAuthority:
     try:
         return TimestampAuthority(
             os.environ["FED_TSA_KEY"], os.environ["FED_TSA_CERT"], os.environ["FED_TSA_STATE"],
+            chain_path=os.environ.get("FED_TSA_CHAIN"),
             passphrase=os.environ.get("FED_TSA_KEY_PASSPHRASE"),
             policy=os.environ.get("FED_TSA_POLICY", DEFAULT_POLICY_OID))
     except KeyError as exc:

@@ -1,76 +1,75 @@
-# Graph Report - DS  (2026-11-26)
+# Graph Report - DS  (2026-11-30)
 
 ## Corpus Check
-- 10 files · ~14,706 words
+- 13 files · ~21,163 words
 - Verdict: corpus is large enough that graph structure adds value.
-- Unclassified: 16 file(s) not represented in the graph (top: .mermaid 9, (none) 6, .ini 1)
+- Unclassified: 11 file(s) not represented in the graph (top: .mermaid 9, (none) 1, .ini 1)
 
 ## Summary
-- 620 nodes · 1478 edges · 50 communities (30 shown, 20 thin omitted)
-- Extraction: 93% EXTRACTED · 7% INFERRED · 0% AMBIGUOUS · INFERRED: 109 edges (avg confidence: 0.91)
+- 763 nodes · 1925 edges · 53 communities (28 shown, 25 thin omitted)
+- Extraction: 90% EXTRACTED · 10% INFERRED · 0% AMBIGUOUS · INFERRED: 183 edges (avg confidence: 0.91)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `817b432e`
+- Built from commit: `e5c9dfd2`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
 ## Community Hubs (Navigation)
-- test_tsa.py
-- ca.py
+- pytest
+- CertificateAuthority
 - Open Design Questions
 - Implementation Plan Architecture
-- pytest
-- verify_token
-- test_ca.py
-- 8. Estado do código
-- test_full_report_envelope_flow
-- sign_report
-- _pack_with_length
-- Ed25519PrivateKey
-- CLAUDE.md
-- test_crypto.py
-- Epoch Key Chain (HKDF)
-- Federation Requirements
 - test_pem_roundtrips_with_and_without_passphrase
+- test_ca_online.py
+- test_ca.py
+- _rsa
+- CSRError
+- ca.py
+- Formatos assinados FED-REPORT/CORROB/CRED/POP/DIR/VERDICT-v1
+- verify_crl
+- CLAUDE.md
+- crypto.py
+- verify_token
+- Federation Requirements
+- hybrid_encrypt
 - tsa.py
-- generate_ed25519_keypair
-- seal_vault
+- service.py
+- generate_symmetric_key
 - Project Statement
 - TSAError
-- crypto.py
-- ._issue
-- CertificateAuthority
-- verify_crl
+- CAError
+- threading
+- Authenticity Requirement
 - create_request
-- build_key_list
-- hybrid_encrypt
-- compute_rid
+- epoch_id_for
 - fingerprint
+- unwrap_from_key_list
+- generate_ed25519_keypair
 
 ## God Nodes (most connected - your core abstractions)
-1. `CertificateAuthority` - 29 edges
-2. `Plano de implementação em Python (19 nov 2026)` - 29 edges
-3. `verify_token()` - 24 edges
-4. `_rsa()` - 23 edges
-5. `CAError` - 23 edges
-6. `generate_csr()` - 22 edges
-7. `generate_ed25519_keypair()` - 21 edges
-8. `TSAError` - 21 edges
-9. `parse_token()` - 19 edges
-10. `test_full_report_envelope_flow()` - 18 edges
+1. `CAError` - 47 edges
+2. `CertificateAuthority` - 29 edges
+3. `Plano de implementação em Python (19 nov 2026)` - 29 edges
+4. `verify_token()` - 27 edges
+5. `_boot()` - 25 edges
+6. `generate_csr()` - 24 edges
+7. `_rsa()` - 23 edges
+8. `TSAError` - 22 edges
+9. `CAService` - 22 edges
+10. `generate_ed25519_keypair()` - 21 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `Chave de conteúdo K_c por mensagem (AES-256-GCM)` --conceptually_related_to--> `aes_gcm_encrypt()`  [INFERRED]
-  docs/Plano de implementação em Python-2.pdf → src/common/crypto.py
-- `Cofre em duas camadas (Arbiter interior, Coordinator exterior)` --conceptually_related_to--> `build_vault_payload()`  [INFERRED]
-  docs/Plano de implementação em Python-2.pdf → src/common/crypto.py
-- `8. Estado do código` --references--> `seal_vault()`  [INFERRED]
-  CLAUDE.md → src/common/crypto.py
-- `8. Estado do código` --references--> `open_vault_outer()`  [INFERRED]
-  CLAUDE.md → src/common/crypto.py
-- `8. Estado do código` --references--> `open_vault_inner()`  [INFERRED]
-  CLAUDE.md → src/common/crypto.py
+- `Passo 4: verificação de cadeia (D12, D13, D14)` --references--> `_check_root()`  [INFERRED]
+  docs/registo_ca_online.md → src/ca/ca.py
+- `Passo 3: arranque idempotente e hierarquia (D4, D5, D10)` --references--> `load_from_env()`  [INFERRED]
+  docs/registo_ca_online.md → src/tsa/tsa.py
+- `5. Ficheiros alterados` --references--> `verify_token()`  [INFERRED]
+  docs/registo_ca_online.md → src/tsa/tsa.py
+- `6. Próximos passos` --references--> `CAService`  [INFERRED]
+  docs/registo_ca_online.md → src/ca/online.py
+- `TSA própria (token Ed25519 ou RFC 3161)` --implements--> `TimestampAuthority`  [INFERRED]
+  docs/Plano de implementação em Python-2.pdf → src/tsa/tsa.py
 
 ## Import Cycles
 - None detected.
@@ -85,152 +84,144 @@
 - **Write-revocation enforcement at Gateway** — pergunta_k_adm, pergunta_gateway, pergunta_pk_e, pergunta_blacklist_pk_e, pergunta_credenciais_em_lote, pergunta_crl [EXTRACTED 1.00]
 - **Separated trusted services (Coordinator, Arbiter, TSA, CA)** — docs_plataforma_de_partilha_privada_de_incidentes_estado_das_decisões_federation_coordinator, docs_plataforma_de_partilha_privada_de_incidentes_estado_das_decisões_federation_arbiter, docs_plataforma_de_partilha_privada_de_incidentes_estado_das_decisões_tsa, docs_plataforma_de_partilha_privada_de_incidentes_estado_das_decisões_ca_privada, docs_plataforma_de_partilha_privada_de_incidentes_estado_das_decisões_separacao_papeis [EXTRACTED 1.00]
 
-## Communities (50 total, 20 thin omitted)
+## Communities (53 total, 25 thin omitted)
 
-### Community 0 - "test_tsa.py"
-Cohesion: 0.12
-Nodes (22): TokenError, ca(), _make_tsa(), _stamp(), test_bad_signature_rejected(), test_concurrent_stamps_have_unique_serials(), work(), test_corrupt_serial_fails_closed() (+14 more)
+### Community 0 - "pytest"
+Cohesion: 0.14
+Nodes (24): TimestampAuthority, TokenError, _make_tsa(), _stamp(), test_bad_signature_rejected(), test_chain_must_start_with_tsa_issuer(), test_constructor_rejects_bad_setup(), test_corrupt_serial_fails_closed() (+16 more)
 
-### Community 1 - "ca.py"
-Cohesion: 0.08
-Nodes (13): Certification Authority (trusted service), CRL (blocks login certificate only), _build_parser(), _load_csr(), main(), _passphrase(), _pem(), _sign_hash() (+5 more)
+### Community 1 - "CertificateAuthority"
+Cohesion: 0.15
+Nodes (3): CertificateAuthority, _iso(), _now()
 
 ### Community 2 - "Open Design Questions"
 Cohesion: 0.06
 Nodes (42): Member blacklist at coordinator (new epoch per revocation), Design notes (diagramas/notas.txt), Pseudonyms inspired by Bitcoin wallets (unlinkability), Is report id public? (open question), TSA different entity from CA?, Automatic corroboration updates after viewing report, PK verification in corroboration is incorrect, Accountability (Arbiter identity opening) (+34 more)
 
 ### Community 3 - "Implementation Plan Architecture"
-Cohesion: 0.08
-Nodes (31): Plano de implementação em Python (19 nov 2026), Arbiter (serviço isolado), Ordem de construção (9 passos), CA privada offline (ca.py), Coordinator (FastAPI, PostgreSQL), Regras de corroboração (mesma época, pk_E distinto, sem repetição), Versão V (diretório de membros + K_adm), Fluxo de disputa (+23 more)
+Cohesion: 0.06
+Nodes (38): Plano de implementação em Python (19 nov 2026), Arbiter (serviço isolado), Ordem de construção (9 passos), CA privada offline (ca.py), Coordinator (FastAPI, PostgreSQL), Regras de corroboração (mesma época, pk_E distinto, sem repetição), Versão V (diretório de membros + K_adm), Fluxo de disputa (+30 more)
 
-### Community 4 - "pytest"
-Cohesion: 0.17
-Nodes (17): generate_rsa_keypair(), _oaep(), rsa_oaep_decrypt(), rsa_oaep_encrypt(), unwrap_content_key(), unwrap_k_adm(), _rsa(), test_content_key_bound_to_rid() (+9 more)
+### Community 4 - "test_pem_roundtrips_with_and_without_passphrase"
+Cohesion: 0.10
+Nodes (21): ed25519_private_from_pem(), ed25519_private_to_pem(), ed25519_public_from_pem(), ed25519_public_from_raw(), ed25519_public_to_pem(), ed25519_public_to_raw(), _encryption_for(), generate_ed25519_keypair() (+13 more)
 
-### Community 5 - "verify_token"
-Cohesion: 0.20
-Nodes (4): TimestampToken, _utcnow(), verify_token(), test_stamp_and_verify()
+### Community 5 - "test_ca_online.py"
+Cohesion: 0.06
+Nodes (49): 1. Ponto de partida, 2. Decisões, 3. O que foi feito, passo a passo, 4. Limitações a registar no relatório, 5. Ficheiros alterados, 6. Próximos passos, Passo 2: remover o CLI (D3), Passo 4: verificação de cadeia (D12, D13, D14) (+41 more)
 
 ### Community 6 - "test_ca.py"
-Cohesion: 0.13
-Nodes (15): CSRError, generate_csr(), verify_certificate(), _cn(), _ext(), test_csr_key_policy(), test_csr_with_bad_signature_rejected(), test_init_creates_valid_root() (+7 more)
+Cohesion: 0.10
+Nodes (32): generate_csr(), _boot(), ca(), _cn(), _ext(), rsa3072(), _snapshot(), _spki() (+24 more)
 
-### Community 7 - "8. Estado do código"
-Cohesion: 0.36
-Nodes (6): 8. Estado do código, current_epoch(), epoch_bounds(), epoch_id_for(), test_epoch_boundaries_at_00_and_12_utc(), test_epoch_respects_timezone_and_rejects_naive()
+### Community 7 - "_rsa"
+Cohesion: 0.09
+Nodes (26): 8. Estado do código, _check_rsa_key(), generate_rsa_keypair(), _kc_label(), _oaep(), rsa_oaep_decrypt(), rsa_oaep_encrypt(), rsa_public_from_der() (+18 more)
 
-### Community 8 - "test_full_report_envelope_flow"
-Cohesion: 0.21
-Nodes (13): aes_gcm_decrypt(), aes_gcm_encrypt(), generate_symmetric_key(), unwrap_from_key_list(), _der(), test_aes_gcm_nonce_is_random(), test_aes_gcm_requires_associated_data(), test_aes_gcm_roundtrip() (+5 more)
+### Community 8 - "CSRError"
+Cohesion: 0.25
+Nodes (4): Passo 1: política de chaves (D1, D2), CSRError, _sign_hash(), validate_csr()
 
-### Community 9 - "sign_report"
-Cohesion: 0.24
-Nodes (9): sign_report(), verify_corroboration(), _verify_envelope(), verify_report(), _envelope(), test_report_and_corroboration_domains_are_separated(), test_report_roundtrip(), test_report_signature_binds_every_field() (+1 more)
+### Community 9 - "ca.py"
+Cohesion: 0.08
+Nodes (15): CRL (blocks login certificate only), _ca_key_usage(), _check_root(), _check_valid(), _key_matches(), _make_issuing(), _make_root(), _policy() (+7 more)
 
-### Community 10 - "_pack_with_length"
+### Community 10 - "Formatos assinados FED-REPORT/CORROB/CRED/POP/DIR/VERDICT-v1"
+Cohesion: 0.17
+Nodes (12): Formatos assinados FED-REPORT/CORROB/CRED/POP/DIR/VERDICT-v1, rid = SHA-256(report_id), serialize_key_list(), sign_corroboration(), _sign_envelope(), sign_report(), verify_report(), _envelope() (+4 more)
+
+### Community 11 - "verify_crl"
 Cohesion: 0.16
-Nodes (11): _admission_message(), create_credential_message(), create_directory_message(), create_pop_message(), envelope_digest(), _envelope_message(), _pack_with_length(), report_aad() (+3 more)
-
-### Community 11 - "Ed25519PrivateKey"
-Cohesion: 0.13
-Nodes (11): Formatos assinados FED-REPORT/CORROB/CRED/POP/DIR/VERDICT-v1, rid = SHA-256(report_id), create_verdict_message(), sign_corroboration(), sign_credential(), sign_directory(), _sign_envelope(), sign_pop() (+3 more)
+Nodes (13): crl_contains(), crl_number(), CRLError, verify_crl(), test_crl_from_other_ca_rejected(), test_crl_number_increases_and_stale_rejected(), test_crl_rejected_after_intermediate_expiry(), test_crl_signed_by_impostor_with_same_name_rejected() (+5 more)
 
 ### Community 12 - "CLAUDE.md"
 Cohesion: 0.13
 Nodes (14): 10. Notas do professor e como foram tratadas, 11. Limitações a declarar no relatório, 12. Decisões em aberto, 13. Como trabalhar neste repositório, 1. Objetivo e prazos, 2. O que o enunciado fixa, 3. Arquitetura decidida, 4. Parâmetros (+6 more)
 
-### Community 13 - "test_crypto.py"
-Cohesion: 0.13
-Nodes (15): ed25519_public_to_raw(), open_vault_inner(), open_vault_outer(), parse_vault_payload(), test_arbiter_alone_cannot_open_vault(), test_chain_epochs_have_distinct_keys(), test_chain_input_validation(), test_chain_is_deterministic() (+7 more)
+### Community 13 - "crypto.py"
+Cohesion: 0.08
+Nodes (20): _admission_message(), create_credential_message(), create_directory_message(), create_pop_message(), envelope_digest(), _envelope_message(), _kadm_label(), _pack_with_length() (+12 more)
 
-### Community 15 - "Epoch Key Chain (HKDF)"
-Cohesion: 0.20
-Nodes (8): derive_epoch_batch(), derive_epoch_key(), _hkdf32(), verify_pop(), test_chain_batch_matches_stepwise_and_returns_next_ck(), test_chain_different_seeds_diverge(), test_chain_key_and_next_are_independent(), test_derived_key_signs_and_verifies()
+### Community 15 - "verify_token"
+Cohesion: 0.16
+Nodes (5): TimestampToken, _utcnow(), verify_token(), test_members_verify_without_nonce(), test_stamp_and_verify()
 
 ### Community 16 - "Federation Requirements"
 Cohesion: 0.17
 Nodes (8): Anonymous Corroboration, Dispute Resolution, Federation Arbiter, Federation Coordinator, Anonymous Incident Reporting, Member Enrollment and Revocation, Publish/Subscribe Distribution Broker, Incident Report JSON Format
 
-### Community 17 - "test_pem_roundtrips_with_and_without_passphrase"
-Cohesion: 0.17
-Nodes (11): ed25519_private_from_pem(), ed25519_private_to_pem(), ed25519_public_from_pem(), _encryption_for(), _password_bytes(), rsa_private_from_pem(), rsa_private_to_pem(), test_empty_passphrase_rejected() (+3 more)
+### Community 17 - "hybrid_encrypt"
+Cohesion: 0.11
+Nodes (17): build_vault_payload(), hybrid_decrypt(), hybrid_encrypt(), open_vault_inner(), open_vault_outer(), parse_vault_payload(), test_arbiter_alone_cannot_open_vault(), test_coordinator_alone_cannot_read_vault() (+9 more)
 
 ### Community 18 - "tsa.py"
-Cohesion: 0.15
+Cohesion: 0.16
 Nodes (14): Trusted Timestamping Service (TSA), _children(), _DERError, _expect(), _generalized_time(), _oid_to_str(), parse_request(), parse_token() (+6 more)
 
-### Community 19 - "generate_ed25519_keypair"
-Cohesion: 0.15
-Nodes (11): ed25519_public_to_pem(), generate_ed25519_keypair(), verify_credential(), verify_directory(), test_build_key_list_rejects_non_rsa_keys(), test_credential_roundtrip_and_failures(), test_cross_domain_signature_not_accepted(), test_directory_boundary_not_ambiguous() (+3 more)
+### Community 19 - "service.py"
+Cohesion: 0.23
+Nodes (5): Passo 3: arranque idempotente e hierarquia (D4, D5, D10), app_from_env(), create_app(), load_from_env(), test_service()
 
-### Community 20 - "seal_vault"
-Cohesion: 0.33
-Nodes (3): build_vault_payload(), seal_vault(), _vault_outer_aad()
+### Community 20 - "generate_symmetric_key"
+Cohesion: 0.12
+Nodes (22): aes_gcm_decrypt(), aes_gcm_encrypt(), build_key_list(), compute_admission_hmac(), compute_rid(), generate_symmetric_key(), verify_admission_hmac(), _der() (+14 more)
 
 ### Community 21 - "Project Statement"
 Cohesion: 0.67
 Nodes (3): Project Statement (enunciado), Deliverables (code + 10-page report, Jan 8 2027; discussion Jan 12 2027), Privacy-Preserving Security Incident Sharing Platform
 
 ### Community 22 - "TSAError"
-Cohesion: 0.12
-Nodes (11): app_from_env(), create_app(), _config_text(), load_from_env(), openssl_available(), _run_openssl(), TimestampAuthority, TSAError (+3 more)
+Cohesion: 0.18
+Nodes (4): _config_text(), openssl_available(), _run_openssl(), TSAError
 
-### Community 23 - "crypto.py"
-Cohesion: 0.12
-Nodes (8): _check_rsa_key(), ed25519_public_from_raw(), _kadm_label(), rsa_public_from_der(), rsa_public_from_pem(), rsa_public_to_der(), rsa_public_to_pem(), wrap_k_adm()
+### Community 23 - "CAError"
+Cohesion: 0.11
+Nodes (17): _build_sans(), CAError, _member_uri(), to_pkcs12(), to_truststore(), verify_member_certificate(), verify_server_certificate(), _member_csr() (+9 more)
 
-### Community 25 - "._issue"
-Cohesion: 0.17
-Nodes (3): _iso(), _now(), _validate_csr()
-
-### Community 26 - "CertificateAuthority"
-Cohesion: 0.16
-Nodes (12): CAError, CertificateAuthority, serial_to_hex(), ca(), test_cannot_issue_after_root_expiry(), test_cli_end_to_end(), test_init_refuses_empty_passphrase_and_overwrite(), test_leaf_validity_capped_by_root() (+4 more)
-
-### Community 27 - "verify_crl"
-Cohesion: 0.20
-Nodes (10): crl_contains(), crl_number(), CRLError, verify_crl(), test_crl_from_other_ca_rejected(), test_crl_number_increases_and_stale_rejected(), test_crl_signed_by_impostor_with_same_name_rejected(), test_empty_crl_is_valid() (+2 more)
+### Community 25 - "threading"
+Cohesion: 0.29
+Nodes (5): ca(), test_concurrent_stamps_have_unique_serials(), work(), tsa(), tsa_key()
 
 ### Community 29 - "create_request"
-Cohesion: 0.19
-Nodes (10): create_request(), _der_uint(), _tlv(), test_non_sha256_request_rejected(), test_openssl_cli_accepts_reply(), test_rejection_response_raises(), test_request_is_valid_rfc3161_for_openssl(), test_request_nonce_is_random() (+2 more)
+Cohesion: 0.21
+Nodes (9): create_request(), _der_uint(), _tlv(), test_non_sha256_request_rejected(), test_openssl_cli_accepts_reply(), test_rejection_response_raises(), test_request_is_valid_rfc3161_for_openssl(), test_request_nonce_is_random() (+1 more)
 
-### Community 30 - "build_key_list"
-Cohesion: 0.15
-Nodes (7): build_key_list(), _kc_label(), parse_key_list(), recipient_key_id(), serialize_key_list(), wrap_content_key(), test_key_list_roundtrip_and_malformed()
+### Community 32 - "epoch_id_for"
+Cohesion: 0.36
+Nodes (5): current_epoch(), epoch_bounds(), epoch_id_for(), test_epoch_boundaries_at_00_and_12_utc(), test_epoch_respects_timezone_and_rejects_naive()
 
-### Community 31 - "hybrid_encrypt"
-Cohesion: 0.27
-Nodes (7): hybrid_decrypt(), hybrid_encrypt(), test_hybrid_bound_to_label_and_associated_data(), test_hybrid_requires_label_and_associated_data(), test_hybrid_roundtrip_large_payload(), test_hybrid_tampered_and_truncated_fail(), test_vault_inner_rejects_mismatched_content()
+### Community 42 - "unwrap_from_key_list"
+Cohesion: 0.29
+Nodes (4): parse_key_list(), recipient_key_id(), unwrap_from_key_list(), test_key_list_roundtrip_and_malformed()
 
-### Community 32 - "compute_rid"
-Cohesion: 0.31
-Nodes (6): compute_admission_hmac(), compute_rid(), verify_admission_hmac(), test_admission_hmac_boundary_not_ambiguous(), test_admission_hmac_roundtrip_and_failures(), test_rid_is_deterministic_and_32_bytes()
+### Community 52 - "generate_ed25519_keypair"
+Cohesion: 0.16
+Nodes (9): create_verdict_message(), sign_directory(), sign_verdict(), verify_directory(), verify_verdict(), test_cross_domain_signature_not_accepted(), test_directory_boundary_not_ambiguous(), test_directory_roundtrip_and_failures() (+1 more)
 
 ## Ambiguous Edges - Review These
 - `Network anonymity layer` → `Gateway (anonymous publish gateway)`  [AMBIGUOUS]
   pergunta.txt · relation: conceptually_related_to
 
 ## Knowledge Gaps
-- **25 isolated node(s):** `CRL (blocks login certificate only)`, `Federation Arbiter`, `Federation Coordinator`, `Publish/Subscribe Distribution Broker`, `Incident Report JSON Format` (+20 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 217 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **20 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **25 isolated node(s):** `Federation Arbiter`, `Federation Coordinator`, `Publish/Subscribe Distribution Broker`, `Incident Report JSON Format`, `Automatic corroboration updates after viewing report` (+20 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 256 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **25 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Python `cryptography` library` connect `Open Design Questions` to `crypto.py`?**
-  _High betweenness centrality (0.068) - this node is a cross-community bridge._
-- **Are the 11 inferred relationships involving `CertificateAuthority` (e.g. with `ca()` and `test_cannot_issue_after_root_expiry()`) actually correct?**
-  _`CertificateAuthority` has 11 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `CRL (blocks login certificate only)`, `Federation Arbiter`, `Federation Coordinator` to the rest of the system?**
+- **Why does `Private federation CA` connect `Open Design Questions` to `ca.py`?**
+  _High betweenness centrality (0.057) - this node is a cross-community bridge._
+- **Are the 24 inferred relationships involving `CAError` (e.g. with `CAService` and `_validate()`) actually correct?**
+  _`CAError` has 24 INFERRED edges - model-reasoned connections that need verification._
+- **What connects `Federation Arbiter`, `Federation Coordinator`, `Publish/Subscribe Distribution Broker` to the rest of the system?**
   _25 weakly-connected nodes found - possible documentation gaps or missing edges._
-- **Should `test_tsa.py` be split into smaller, more focused modules?**
-  _Cohesion score 0.12121212121212122 - nodes in this community are weakly interconnected._
-- **Why does `Plano de implementação em Python (19 nov 2026)` connect `Implementation Plan Architecture` to `Ed25519PrivateKey`?**
-  _High betweenness centrality (0.068) - this node is a cross-community bridge._
-- **Should `ca.py` be split into smaller, more focused modules?**
-  _Cohesion score 0.0773109243697479 - nodes in this community are weakly interconnected._
+- **Should `pytest` be split into smaller, more focused modules?**
+  _Cohesion score 0.13663663663663664 - nodes in this community are weakly interconnected._
+- **Why does `CertificateAuthority` connect `CertificateAuthority` to `pytest`, `fingerprint`, `test_ca_online.py`, `test_ca.py`, `ca.py`?**
+  _High betweenness centrality (0.055) - this node is a cross-community bridge._
+- **Are the 6 inferred relationships involving `CertificateAuthority` (e.g. with `CAService` and `_boot()`) actually correct?**
+  _`CertificateAuthority` has 6 INFERRED edges - model-reasoned connections that need verification._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
