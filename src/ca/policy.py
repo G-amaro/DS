@@ -1,16 +1,17 @@
-"""Camada online da CA: quem pode pedir o quê (passo 5a).
+"""Política da CA: quem pode pedir o quê (passo 5a; antes `online.py`).
 
-Não tem rede: recebe PEMs e o certificado do cliente já extraído da ligação TLS.
-O transporte HTTPS (biblioteca padrão, certificado do cliente via `getpeercert`)
-fica para o serviço (passo 5b), que só converte as exceções daqui em códigos HTTP.
+Não tem rede: recebe PEMs e o certificado de quem pede, já autenticado pelo transporte.
+O transporte é o socket Unix de `service.py` (passo 5c): o pedido vem assinado com a
+chave desse certificado, e o serviço só converte as exceções daqui em códigos de resposta.
 
 Regras:
-- Serviços (coordinator, arbiter, gateway, kafka, tsa): TOFU. Cada nome da tabela
+- Serviços (coordinator, arbiter, gateway, tsa): TOFU. Cada nome da tabela
   `services.json` só pode ser pedido uma vez; o primeiro pedido válido fica com o
   nome. CN, SAN e EKU vêm da tabela e do código, nunca do CSR.
-- Certificados de membro e revogações: só o Coordinator (mTLS). Só certificados de
-  membro podem ser revogados por esta via.
-- CRL: só Coordinator, Arbiter e Kafka; nunca membros.
+- Certificados de membro e revogações: só o Coordinator (pedido assinado). Só
+  certificados de membro podem ser revogados por esta via.
+- CRL: só o Coordinator, que a entrega ao Arbiter e ao Kafka (como nos diagramas);
+  nunca membros.
 
 A CA só vê `member_id` e a chave de login (Ed25519) de cada membro: nunca `pk_E` nem
 `sk_enc`, por isso não consegue ligar relatórios a membros.
@@ -35,15 +36,15 @@ from src.ca import ca as ca_mod
 from src.ca.ca import CAError, CertificateAuthority
 
 # Tipo de cada serviço (fixo no código; a tabela só dá os nomes de rede).
+# O Kafka não está aqui: autentica as entidades com SASL/SCRAM e não precisa de certificado.
 SERVICE_KINDS = {
     "coordinator": "server",
     "arbiter": "server",
     "gateway": "server",
-    "kafka": "server",
-    "tsa": "tsa",  # certificado de carimbos (RFC 3161) + certificado TLS
+    "tsa": "tsa",  # só o certificado de carimbos (RFC 3161); sem TLS, não precisa de outro
 }
 MEMBER_ISSUERS = frozenset({"coordinator"})            # pedem certificados de membro e revogam
-CRL_READERS = frozenset({"coordinator", "arbiter", "kafka"})  # nunca membros
+CRL_READERS = frozenset({"coordinator"})  # entrega-a ao Arbiter e ao Kafka; nunca membros
 TSA_MIN_RSA_BITS = 3072
 
 SERVICES_FILE = "services.json"
@@ -51,20 +52,20 @@ CRL_FILE = "crl.pem"
 MAX_CSR_LEN = 8192  # um CSR PEM nosso tem < 2 KB
 
 
-class OnlineError(Exception):
-    """Erro de um pedido à CA online; `status` é o código HTTP correspondente."""
+class PolicyError(Exception):
+    """Erro de um pedido à CA; `status` é o código de resposta (ao estilo HTTP)."""
     status = 400
 
 
-class BadRequest(OnlineError):
+class BadRequest(PolicyError):
     status = 400
 
 
-class Forbidden(OnlineError):
+class Forbidden(PolicyError):
     status = 403
 
 
-class Conflict(OnlineError):
+class Conflict(PolicyError):
     status = 409
 
 
@@ -121,7 +122,7 @@ def _validate(csr: x509.CertificateSigningRequest):
         raise BadRequest(str(exc)) from exc
 
 
-class CAService:
+class CAPolicy:
     """Autorização e TOFU por cima da `CertificateAuthority`.
 
     Um lock serializa todas as operações que alteram o estado: dois pedidos TOFU
@@ -138,62 +139,51 @@ class CAService:
 
     def _authorize(self, peer: Optional[x509.Certificate], allowed: frozenset[str],
                    now: Optional[datetime]) -> str:
-        """Confirma que o cliente TLS é um dos serviços `allowed`, emitido por nós e não revogado."""
+        """Confirma que quem pede é um dos serviços `allowed`, emitido por nós e não revogado."""
         if peer is None:
-            raise Forbidden("Pedido sem certificado de cliente.")
+            raise Forbidden("Pedido sem certificado de quem pede.")
         try:
             name = ca_mod.verify_service_certificate(
                 peer, self.ca.root_cert, [self.ca.cert], set(allowed), now=now)
         except CAError as exc:
             raise Forbidden(str(exc)) from exc
         if self.ca.issued_kind(peer.serial_number) != "server":
-            raise Forbidden("Certificado de cliente desconhecido para esta CA.")
+            raise Forbidden("Certificado desconhecido para esta CA.")
         if self.ca.is_revoked(peer.serial_number):
-            raise Forbidden("Certificado de cliente revogado.")
+            raise Forbidden("Certificado revogado.")
         return name
 
     # --- Serviços (TOFU) ---
 
     def request_service_certificate(self, name: str, csr_pem: str,
-                                    tls_csr_pem: Optional[str] = None,
                                     now: Optional[datetime] = None) -> dict:
         """Primeiro pedido de certificado de um serviço; os seguintes dão Conflict.
 
-        Para a TSA, `csr_pem` é o da chave de carimbos (RSA >= 3072) e `tls_csr_pem` o do TLS;
-        os dois são validados antes de emitir qualquer um, para o nome não ficar meio tomado.
+        Para a TSA, o CSR é o da chave de carimbos (RSA >= 3072) e o certificado tem só a EKU
+        timeStamping. Os restantes serviços recebem um certificado de serviço (serverAuth +
+        clientAuth), cuja chave usam para assinar pedidos.
         """
         spec = self.services.get(name)
         if spec is None:
             raise Forbidden(f"Serviço {name!r} não consta da tabela da CA.")
         kind = SERVICE_KINDS[name]
         csr = _load_csr(csr_pem)
-        if kind == "tsa":
-            if tls_csr_pem is None:
-                raise BadRequest("A TSA precisa de dois CSRs: carimbos e TLS.")
-            tls_csr = _load_csr(tls_csr_pem)
-            key = _validate(csr)
-            if not isinstance(key, rsa.RSAPublicKey) or key.key_size < TSA_MIN_RSA_BITS:
-                raise BadRequest(f"A chave de carimbos da TSA tem de ser RSA >= {TSA_MIN_RSA_BITS}.")
-            _validate(tls_csr)
-        else:
-            if tls_csr_pem is not None:
-                raise BadRequest("Só a TSA envia um segundo CSR.")
-            tls_csr = csr
-            _validate(csr)
+        key = _validate(csr)
+        if kind == "tsa" and (not isinstance(key, rsa.RSAPublicKey) or key.key_size < TSA_MIN_RSA_BITS):
+            raise BadRequest(f"A chave de carimbos da TSA tem de ser RSA >= {TSA_MIN_RSA_BITS}.")
 
         with self._lock:
             if self.ca.service_claimed(name):
                 raise Conflict(f"O serviço {name!r} já tem certificado (TOFU).")
             try:
-                result = {}
                 if kind == "tsa":
-                    result["tsa_certificate"] = _pem(self.ca.issue_tsa_cert(csr, name, now=now))
-                tls = self.ca.issue_server_cert(tls_csr, name, list(spec.dns), list(spec.ips), now=now)
+                    cert = self.ca.issue_tsa_cert(csr, name, now=now)
+                else:
+                    cert = self.ca.issue_server_cert(csr, name, list(spec.dns), list(spec.ips), now=now)
             except CAError as exc:
                 raise BadRequest(str(exc)) from exc
-        result.update(certificate=_pem(tls), chain=self._chain_pem(),
-                      fingerprint=ca_mod.fingerprint(tls))
-        return result
+        return {"certificate": _pem(cert), "chain": self._chain_pem(),
+                "fingerprint": ca_mod.fingerprint(cert)}
 
     # --- Membros (só o Coordinator) ---
 
@@ -230,7 +220,7 @@ class CAService:
             crl = self._new_crl(now)
         return crl.public_bytes(serialization.Encoding.PEM).decode("ascii")
 
-    # --- CRL (Coordinator, Arbiter, Kafka) ---
+    # --- CRL (só o Coordinator) ---
 
     def current_crl(self, peer: Optional[x509.Certificate], now: Optional[datetime] = None) -> str:
         """CRL atual; é renovada quando passa a meio da validade (ou se faltar/for inválida)."""

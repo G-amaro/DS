@@ -6,7 +6,6 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
-from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from src.ca import ca as ca_mod
@@ -26,10 +25,6 @@ def _boot(d, pw=PW, **kw):
 
 def _snapshot(d):
     return {f.name: f.read_bytes() for f in sorted(d.iterdir())}
-
-
-def _tls(d):
-    return x509.load_pem_x509_certificate((d / ca_mod.TLS_CERT_FILE).read_bytes())
 
 
 def _spki(pub):
@@ -71,32 +66,15 @@ def test_bootstrap_creates_hierarchy(ca, tmp_path):
     assert issuing.not_valid_after_utc <= root.not_valid_after_utc
     assert ca.chain == [issuing, root]
     assert ca.fingerprint == ca_mod.fingerprint(root) and len(ca.fingerprint) == 64
-    # TLS da CA: emitido pela intermédia, serverAuth, SAN por omissão
-    tls = _tls(tmp_path / "ca")
-    tls.verify_directly_issued_by(issuing)
-    assert not _ext(tls, x509.BasicConstraints).value.ca
-    assert list(_ext(tls, x509.ExtendedKeyUsage).value) == [ExtendedKeyUsageOID.SERVER_AUTH]
-    san = _ext(tls, x509.SubjectAlternativeName).value
-    assert san.get_values_for_type(x509.DNSName) == ["localhost"]
-    assert [str(i) for i in san.get_values_for_type(x509.IPAddress)] == ["127.0.0.1"]
-    assert ca._state["issued"][ca_mod.serial_to_hex(tls.serial_number)]["kind"] == ca_mod.TLS_KIND
-
-
-def test_tls_san_from_arguments(tmp_path):
-    _boot(tmp_path / "ca", tls_dns=["ca.federacao.lan"], tls_ips=["10.0.0.5"])
-    san = _ext(_tls(tmp_path / "ca"), x509.SubjectAlternativeName).value
-    assert san.get_values_for_type(x509.DNSName) == ["ca.federacao.lan"]
-    assert [str(i) for i in san.get_values_for_type(x509.IPAddress)] == ["10.0.0.5"]
-    for kw in ({"tls_dns": [], "tls_ips": []}, {"tls_ips": ["não-é-ip"]}):
-        with pytest.raises(CAError):
-            _boot(tmp_path / "outra", **kw)
-        assert not (tmp_path / "outra").exists()  # validado antes de criar a pasta
+    # sem certificado TLS próprio: a CA fala só por socket Unix
+    assert not (tmp_path / "ca" / "tls.cert.pem").exists()
+    assert ca._state["issued"] == {}
 
 
 def test_keys_encrypted_and_private(ca, tmp_path):
     d = tmp_path / "ca"
     assert d.stat().st_mode & 0o777 == 0o700
-    for name in (ca_mod.ROOT_KEY_FILE, ca_mod.ISSUING_KEY_FILE, ca_mod.TLS_KEY_FILE):
+    for name in (ca_mod.ROOT_KEY_FILE, ca_mod.ISSUING_KEY_FILE):
         path = d / name
         assert path.stat().st_mode & 0o777 == 0o600
         pem = path.read_bytes()
@@ -136,10 +114,9 @@ def test_issuing_recreated_only_without_issued_certs(tmp_path):
     old = ca.cert
     for f in (ca_mod.ISSUING_KEY_FILE, ca_mod.ISSUING_CERT_FILE):
         (d / f).unlink()
-    ca2 = _boot(d)  # só havia o TLS da própria CA: pode recriar
+    ca2 = _boot(d)  # ainda nada emitido: pode recriar
     assert ca2.cert != old and ca2.root_cert == ca.root_cert
     ca2.cert.verify_directly_issued_by(ca2.root_cert)
-    _tls(d).verify_directly_issued_by(ca2.cert)  # o TLS antigo foi reemitido
 
     ca2.issue_member_cert(_member_csr(), "m1")
     for f in (ca_mod.ISSUING_KEY_FILE, ca_mod.ISSUING_CERT_FILE):
@@ -160,7 +137,7 @@ def test_missing_issuing_needs_root_key(ca, tmp_path):
 
 @pytest.mark.parametrize("missing", [
     ca_mod.ROOT_CERT_FILE, ca_mod.ISSUING_KEY_FILE, ca_mod.ISSUING_CERT_FILE,
-    ca_mod.TLS_KEY_FILE, ca_mod.TLS_CERT_FILE, ca_mod.STATE_FILE])
+    ca_mod.STATE_FILE])
 def test_partial_state_rejected_without_changes(ca, tmp_path, missing):
     d = tmp_path / "ca"
     (d / missing).unlink()
@@ -168,15 +145,6 @@ def test_partial_state_rejected_without_changes(ca, tmp_path, missing):
     with pytest.raises(CAError):
         _boot(d)
     assert _snapshot(d) == before
-
-
-def test_tls_pair_missing_is_reissued(ca, tmp_path):
-    d = tmp_path / "ca"
-    old = _tls(d)
-    for f in (ca_mod.TLS_KEY_FILE, ca_mod.TLS_CERT_FILE):
-        (d / f).unlink()
-    _boot(d)
-    assert _tls(d).serial_number != old.serial_number
 
 
 def test_issuing_from_other_root_rejected(tmp_path):
@@ -196,17 +164,6 @@ def test_issuing_from_other_root_rejected(tmp_path):
         _boot(c)
 
 
-def test_expired_tls_is_reissued(ca, tmp_path):
-    d = tmp_path / "ca"
-    old = _tls(d)
-    later = old.not_valid_after_utc + timedelta(days=1)
-    again = _boot(d, now=later)
-    new = _tls(d)
-    assert new.serial_number != old.serial_number
-    assert new.not_valid_after_utc > later
-    new.verify_directly_issued_by(again.cert)
-
-
 def test_expired_issuing_rejected(ca, tmp_path):
     with pytest.raises(CAError, match="intermédia expirou"):
         _boot(tmp_path / "ca", now=ca.cert.not_valid_after_utc + timedelta(days=1))
@@ -223,21 +180,19 @@ def test_passphrase_required_and_checked(ca, tmp_path):
 
 def test_server_cert(ca):
     _, csr = ca_mod.generate_csr("evil-cn-from-csr")
-    cert = ca.issue_server_cert(csr, "kafka", dns_names=["kafka", "localhost"], ip_addresses=["127.0.0.1"])
-    assert _cn(cert) == "kafka"  # o subject vem da CA, não do CSR
-    for host in ("kafka", "localhost", "127.0.0.1"):
-        ca_mod.verify_server_certificate(cert, ca.root_cert, [ca.cert], host)
+    cert = ca.issue_server_cert(csr, "gateway", dns_names=["gateway", "localhost"], ip_addresses=["127.0.0.1"])
+    assert _cn(cert) == "gateway"  # o subject vem da CA, não do CSR
     assert not _ext(cert, x509.BasicConstraints).value.ca
     assert _ext(cert, x509.ExtendedKeyUsage).value == x509.ExtendedKeyUsage(
         [ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH])
-    # Serve de cliente TLS (serviço) mas nunca de membro.
-    assert ca_mod.verify_service_certificate(cert, ca.root_cert, [ca.cert], {"kafka"}) == "kafka"
+    # Serve para o serviço assinar pedidos, mas nunca de membro.
+    assert ca_mod.verify_service_certificate(cert, ca.root_cert, [ca.cert], {"gateway"}) == "gateway"
     with pytest.raises(CAError):
         ca_mod.verify_service_certificate(cert, ca.root_cert, [ca.cert], {"coordinator"})
     with pytest.raises(CAError):
         ca_mod.verify_member_certificate(cert, ca.root_cert, [ca.cert])
     san = _ext(cert, x509.SubjectAlternativeName).value
-    assert san.get_values_for_type(x509.DNSName) == ["kafka", "localhost"]
+    assert san.get_values_for_type(x509.DNSName) == ["gateway", "localhost"]
     assert [str(i) for i in san.get_values_for_type(x509.IPAddress)] == ["127.0.0.1"]
     assert cert.not_valid_after_utc <= ca.cert.not_valid_after_utc
 
@@ -274,9 +229,9 @@ def test_tsa_cert_has_critical_timestamping_eku_only(ca):
     assert eku.critical
     assert list(eku.value) == [ExtendedKeyUsageOID.TIME_STAMPING]
     cert.verify_directly_issued_by(ca.cert)
-    # Só serve para carimbos: nem TLS de servidor nem login de cliente.
+    # Só serve para carimbos: nem certificado de serviço nem login de membro.
     with pytest.raises(CAError):
-        ca_mod.verify_server_certificate(cert, ca.root_cert, [ca.cert], "tsa")
+        ca_mod.verify_service_certificate(cert, ca.root_cert, [ca.cert], {"tsa"})
     with pytest.raises(CAError):
         ca_mod.verify_member_certificate(cert, ca.root_cert, [ca.cert])
 
@@ -375,16 +330,20 @@ def test_member_chain_failures(ca, tmp_path):
             ca_mod.verify_member_certificate(cert, root, inter, now=now)
 
 
-def test_server_chain_failures(ca, tmp_path):
+def test_service_chain_failures(ca, tmp_path):
     cert = _server_cert(ca)
     other = _boot(tmp_path / "other")
-    ca_mod.verify_server_certificate(cert, ca.root_cert, [ca.cert], "gateway")
-    for root, inter, host in ((ca.root_cert, [ca.cert], "outro-host"),
-                              (ca.root_cert, [ca.cert], "10.0.0.9"),
-                              (other.root_cert, [other.cert], "gateway"),
-                              (ca.root_cert, [other.cert], "gateway")):
+    assert ca_mod.verify_service_certificate(cert, ca.root_cert, [ca.cert], {"gateway"}) == "gateway"
+    for root, inter, allowed, now in (
+            (ca.root_cert, [ca.cert], {"coordinator"}, None),          # nome não autorizado
+            (other.root_cert, [other.cert], {"gateway"}, None),        # outra raiz
+            (ca.root_cert, [other.cert], {"gateway"}, None),           # intermédia de outra raiz
+            (ca.root_cert, [], {"gateway"}, None),                     # sem a intermédia
+            (ca.cert, [], {"gateway"}, None),                          # intermédia como âncora
+            (ca.root_cert, [ca.cert], {"gateway"},
+             cert.not_valid_after_utc + timedelta(seconds=1))):        # expirado
         with pytest.raises(CAError):
-            ca_mod.verify_server_certificate(cert, root, inter, host)
+            ca_mod.verify_service_certificate(cert, root, inter, allowed, now=now)
 
 
 def test_roles_are_not_interchangeable(ca):
@@ -393,7 +352,7 @@ def test_roles_are_not_interchangeable(ca):
     with pytest.raises(CAError):
         ca_mod.verify_member_certificate(server, ca.root_cert, [ca.cert])  # sem clientAuth
     with pytest.raises(CAError):
-        ca_mod.verify_server_certificate(member, ca.root_cert, [ca.cert], "m1")  # sem serverAuth
+        ca_mod.verify_service_certificate(member, ca.root_cert, [ca.cert], {"m1"})  # OU=members
 
 
 def test_expired_intermediate_invalidates_leaf(tmp_path):
@@ -505,22 +464,3 @@ def test_state_persists_across_reload(ca, tmp_path):
     crl = again.issue_crl()
     assert ca_mod.crl_number(crl) == 2
     assert ca_mod.crl_contains(crl, cert.serial_number)
-
-
-# --- PKCS12 ---
-
-def test_pkcs12_keystore_and_truststore(ca):
-    key, csr = ca_mod.generate_csr("kafka")
-    cert = ca.issue_server_cert(csr, "kafka", dns_names=["kafka"])
-    data = ca_mod.to_pkcs12(key, cert, ca.chain, "pw", "kafka")
-    loaded_key, loaded_cert, extra = pkcs12.load_key_and_certificates(data, b"pw")
-    assert loaded_cert == cert and extra == [ca.cert, ca.root_cert]
-    assert loaded_key.private_numbers() == key.private_numbers()
-    trust = pkcs12.load_pkcs12(ca_mod.to_truststore(ca.root_cert, "pw"), b"pw")
-    assert [c.certificate for c in trust.additional_certs] == [ca.root_cert]
-    with pytest.raises(CAError):
-        ca_mod.to_truststore(ca.cert, "pw")  # a intermédia não é âncora
-    with pytest.raises(CAError):
-        ca_mod.to_pkcs12(key, cert, [], "pw", "kafka")
-    with pytest.raises(ValueError):
-        pkcs12.load_key_and_certificates(data, b"errada")

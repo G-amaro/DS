@@ -3,15 +3,14 @@
 `POST /v1/timestamp` com corpo `application/timestamp-query` (TimeStampReq DER) devolve
 `application/timestamp-reply` (TimeStampResp DER).
 
-Arranque (TLS mútuo, sem logs de acesso, um único processo por causa do ficheiro de serial).
-O certificado TLS é um certificado de servidor próprio: o da TSA tem só a EKU timeStamping
-e não serve para TLS.
+Arranque (HTTP sem TLS, sem logs de acesso, um único processo por causa do ficheiro de
+serial). O token é assinado e verifica-se só com a raiz, por isso o canal não precisa de
+TLS; o pedido do Gateway só leva um hash e um nonce. A chave, o certificado e a cadeia vêm
+da pasta criada pelo cliente da CA na 1.ª execução (`src/ca/client.py`, serviço "tsa").
 
-    FED_TSA_KEY=data/tsa/tsa.key FED_TSA_CERT=data/tsa/tsa.pem FED_TSA_STATE=data/tsa/state \\
-    FED_TSA_CHAIN=data/tsa/chain.pem FED_TSA_KEY_PASSPHRASE=... \\
-    uvicorn --factory src.tsa.service:app_from_env --no-access-log \\
-        --ssl-keyfile data/tsa/tls.key --ssl-certfile data/tsa/tls.pem \\
-        --ssl-ca-certs data/tsa/root.cert.pem --ssl-cert-reqs 2
+    FED_TSA_KEY=pki/tsa/key.pem FED_TSA_CERT=pki/tsa/cert.pem FED_TSA_STATE=pki/tsa/state \\
+    FED_TSA_CHAIN=pki/tsa/chain.pem FED_TSA_KEY_PASSPHRASE=... \\
+    uvicorn --factory src.tsa.service:app_from_env --no-access-log --uds pki/tsa/tsa.sock
 
 `FED_TSA_CHAIN` (intermédia da CA) vai dentro de cada token, para que se verifique
 só com a raiz.

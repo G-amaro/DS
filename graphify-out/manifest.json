@@ -1,8 +1,8 @@
 {
   "src/ca/ca.py": {
-    "mtime": 1796059088.4662962,
-    "seen": 1796059211.532843,
-    "ast_hash": "b6f3e63cd2580f242110847cc44b350f",
+    "mtime": 1796293486.8651946,
+    "seen": 1796293594.82898,
+    "ast_hash": "7b891b4da73718b06ce4091c0808296b",
     "semantic_hash": ""
   },
   "src/common/__init__.py": {
@@ -18,9 +18,9 @@
     "semantic_hash": ""
   },
   "src/tsa/service.py": {
-    "mtime": 1796058418.3770943,
-    "seen": 1796058454.4092338,
-    "ast_hash": "d40871dda3c677647054538e1af626eb",
+    "mtime": 1796292993.4273038,
+    "seen": 1796293028.753597,
+    "ast_hash": "6103389aaab1cd1a39040e911bf6fb05",
     "semantic_hash": ""
   },
   "src/tsa/tsa.py": {
@@ -30,9 +30,9 @@
     "semantic_hash": ""
   },
   "tests/test_ca.py": {
-    "mtime": 1796059194.7633743,
-    "seen": 1796059211.532851,
-    "ast_hash": "410a9366e2d557b5f03a368bf8f37a97",
+    "mtime": 1796293503.6921275,
+    "seen": 1796293594.82899,
+    "ast_hash": "844c58782a2b839844245878bf4d9042",
     "semantic_hash": ""
   },
   "tests/test_crypto.py": {
@@ -95,22 +95,52 @@
     "ast_hash": "56061192ff49ba9331f6ad4dadad0ec5",
     "semantic_hash": ""
   },
-  "src/ca/online.py": {
-    "mtime": 1796059150.731651,
-    "seen": 1796059211.532845,
-    "ast_hash": "6577c2da903e0d65e51a043ba92a5835",
+  "src/ca/service.py": {
+    "mtime": 1796293545.623996,
+    "seen": 1796293594.828985,
+    "ast_hash": "abbc538984fbe98419f0fb246fc7c122",
     "semantic_hash": ""
   },
-  "tests/test_ca_online.py": {
-    "mtime": 1796059194.7916555,
-    "seen": 1796059211.532852,
-    "ast_hash": "08b8f20eeaf0cf5bad3e187a88479ef4",
+  "tests/test_ca_service.py": {
+    "mtime": 1796293535.6147907,
+    "seen": 1796293594.828992,
+    "ast_hash": "741ec7402f21ad2cf1b08a19d52f5ef8",
     "semantic_hash": ""
   },
-  "docs/registo_ca_online.md": {
-    "mtime": 1796059372.7244067,
-    "seen": 1796059429.9190779,
-    "ast_hash": "16efd954e47f0e49296d0ac09ff783bf",
+  "src/ca/protocol.py": {
+    "mtime": 1796292803.5135329,
+    "seen": 1796293028.7535932,
+    "ast_hash": "f32d6eeee217b99fb3276e9af02396d8",
+    "semantic_hash": ""
+  },
+  "src/ca/client.py": {
+    "mtime": 1796293535.6098568,
+    "seen": 1796293594.828982,
+    "ast_hash": "d460f6cb481279f10abe162eca35ba73",
+    "semantic_hash": ""
+  },
+  "tests/test_ca_client.py": {
+    "mtime": 1796293545.6241164,
+    "seen": 1796293594.82899,
+    "ast_hash": "ad8e013a46e7d4d3b6315119ffec97d5",
+    "semantic_hash": ""
+  },
+  "src/ca/policy.py": {
+    "mtime": 1796293565.305513,
+    "seen": 1796293594.828983,
+    "ast_hash": "aeb2b10e5c548006f31ca5786add8c9c",
+    "semantic_hash": ""
+  },
+  "tests/test_ca_policy.py": {
+    "mtime": 1796293545.6241992,
+    "seen": 1796293594.828991,
+    "ast_hash": "ada922c038db6f7a95eb71ef10d617f5",
+    "semantic_hash": ""
+  },
+  "docs/registo_ca.md": {
+    "mtime": 1796293583.5207236,
+    "seen": 1796293594.8289971,
+    "ast_hash": "de05a20a250aa331f8b9f10269ac18c2",
     "semantic_hash": ""
   }
 }

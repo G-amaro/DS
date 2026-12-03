@@ -1,27 +1,28 @@
 """CA privada da federação.
 
 Não tem interface de linha de comandos: é usada através desta API pelo serviço
-online da CA, que por sua vez só é chamado pelas restantes entidades (o
-Coordinator, no caso dos membros).
+local da CA (socket Unix, `service.py`), que por sua vez só é chamado pelas
+restantes entidades (o Coordinator, no caso dos membros). Quem pode pedir o quê
+está em `policy.py`; este módulo emite e verifica, sem saber quem pede.
 
 Hierarquia de dois níveis:
 - raiz (autoassinada, pathLen=1): só assina a intermédia; a sua chave só é
   decifrada quando a intermédia ainda não existe e pode depois ser retirada
   do dispositivo (raiz offline);
 - intermédia de emissão (pathLen=0): assina todos os certificados finais e as
-  CRLs; é a única chave privada que o serviço online mantém em memória.
+  CRLs; é a única chave privada que o serviço da CA mantém em memória.
 
-`CertificateAuthority.bootstrap` é idempotente: cria apenas o que falta (raiz,
-intermédia, certificado TLS da própria CA) e falha fechada perante qualquer
-estado inconsistente, sem regenerar nada por iniciativa própria.
+`CertificateAuthority.bootstrap` é idempotente: cria apenas o que falta (raiz e
+intermédia) e falha fechada perante qualquer estado inconsistente, sem regenerar
+nada por iniciativa própria. A CA não tem certificado TLS próprio: fala só por um
+socket Unix local, sem TLS.
 
 Responsabilidades (ver plano, secção 4 e passo 2):
 - gerar a raiz e a intermédia;
-- assinar CSRs de servidores (Kafka, Coordinator, Arbiter, Gateway), da TSA
-  (extensão timeStamping) e certificados de login de membros (clientAuth);
+- assinar CSRs de serviços (Coordinator, Arbiter, Gateway), da TSA (extensão
+  timeStamping) e certificados de login de membros (clientAuth);
 - assinar CRLs (RFC 5280) com cRLNumber crescente e nextUpdate;
-- oferecer verificação de certificados e de CRLs para os restantes serviços;
-- exportar keystore/truststore PKCS12 para o Kafka.
+- oferecer verificação de certificados e de CRLs para os restantes serviços.
 
 A CA nunca emite credenciais de publicação: esse papel é do Coordinator.
 O assunto (subject) e as extensões dos certificados são decididos pela CA,
@@ -48,7 +49,6 @@ from cryptography.x509 import verification
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
-from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 ROOT_VALIDITY_DAYS = 3650
@@ -62,10 +62,7 @@ ROOT_KEY_FILE = "root.key.pem"
 ROOT_CERT_FILE = "root.cert.pem"
 ISSUING_KEY_FILE = "issuing.key.pem"
 ISSUING_CERT_FILE = "issuing.cert.pem"
-TLS_KEY_FILE = "tls.key.pem"
-TLS_CERT_FILE = "tls.cert.pem"
 STATE_FILE = "ca_state.json"
-TLS_KIND = "ca-tls"  # tipo, no estado, do certificado TLS da própria CA
 MEMBER_URI_PREFIX = "urn:fed:member:"  # SAN dos certificados de membro
 _MEMBER_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
@@ -210,27 +207,10 @@ def verify_member_certificate(cert: x509.Certificate, root_cert: x509.Certificat
     return member_id
 
 
-def verify_server_certificate(cert: x509.Certificate, root_cert: x509.Certificate,
-                              intermediates: list[x509.Certificate], host: str,
-                              now: Optional[datetime] = None) -> None:
-    """Valida um certificado de servidor até à raiz para o nome `host` (DNS ou IP).
-
-    Exige EKU serverAuth e que `host` conste do SAN.
-    """
-    try:
-        subject: x509.GeneralName = x509.IPAddress(ipaddress.ip_address(host))
-    except ValueError:
-        subject = x509.DNSName(host)
-    try:
-        _policy(root_cert, now).build_server_verifier(subject).verify(cert, intermediates)
-    except (verification.VerificationError, ValueError) as exc:
-        raise CAError(f"Certificado de servidor inválido para {host}: {exc}") from exc
-
-
 def verify_service_certificate(cert: x509.Certificate, root_cert: x509.Certificate,
                                intermediates: list[x509.Certificate], allowed: set[str],
                                now: Optional[datetime] = None) -> str:
-    """Valida o certificado de um serviço que se liga como cliente TLS e devolve o seu nome.
+    """Valida o certificado de um serviço que assina um pedido e devolve o seu nome.
 
     Exige EKU clientAuth (verificador de cliente da biblioteca), OU=servers e um CN que esteja
     em `allowed` (ex.: {"coordinator"} para pedir certificados de membro).
@@ -293,29 +273,6 @@ def crl_number(crl: x509.CertificateRevocationList) -> int:
 def crl_contains(crl: x509.CertificateRevocationList, serial: int) -> bool:
     """True se o serial consta da CRL."""
     return crl.get_revoked_certificate_by_serial_number(serial) is not None
-
-
-# --- PKCS12 (Kafka) ---
-
-def to_pkcs12(private_key, cert: x509.Certificate, chain: list[x509.Certificate],
-              password: str, name: str) -> bytes:
-    """Keystore PKCS12 (chave, certificado e cadeia [intermédia, raiz]) para o broker Kafka."""
-    if not chain:
-        raise CAError("A keystore precisa da cadeia (pelo menos a intermédia).")
-    return pkcs12.serialize_key_and_certificates(
-        name.encode("utf-8"), private_key, cert, list(chain),
-        serialization.BestAvailableEncryption(password.encode("utf-8")),
-    )
-
-
-def to_truststore(root_cert: x509.Certificate, password: str, name: str = "federation-ca") -> bytes:
-    """Truststore PKCS12 só com a raiz da CA (formato lido pelo Java)."""
-    if root_cert.issuer != root_cert.subject:
-        raise CAError("A truststore só leva a raiz (certificado autoassinado).")
-    entry = pkcs12.PKCS12Certificate(root_cert, name.encode("utf-8"))
-    return pkcs12.serialize_java_truststore(
-        [entry], serialization.BestAvailableEncryption(password.encode("utf-8"))
-    )
 
 
 # --- Auxiliares da hierarquia ---
@@ -450,7 +407,6 @@ class CertificateAuthority:
 
     @classmethod
     def bootstrap(cls, directory, passphrase: str, *,
-                  tls_dns: Optional[list[str]] = None, tls_ips: Optional[list[str]] = None,
                   organization: str = "Federation",
                   root_days: int = ROOT_VALIDITY_DAYS, issuing_days: int = ISSUING_VALIDITY_DAYS,
                   now: Optional[datetime] = None) -> "CertificateAuthority":
@@ -459,33 +415,25 @@ class CertificateAuthority:
         1. Raiz: criada apenas se a pasta estiver vazia.
         2. Intermédia: criada (com a chave da raiz) se faltar e ainda não houver
            certificados emitidos; caso contrário, erro.
-        3. Certificado TLS da CA: emitido pela intermédia se faltar, se tiver
-           expirado ou se não tiver sido emitido pela intermédia atual.
 
         Qualquer estado parcial ou inconsistente dá CAError sem alterar nada.
-        `tls_dns`/`tls_ips` só são usados quando o certificado TLS é (re)emitido;
-        por omissão, localhost e 127.0.0.1.
         """
         if not passphrase:
             raise CAError("As chaves da CA têm de ser protegidas por uma passphrase.")
-        if tls_dns is None and tls_ips is None:
-            tls_dns, tls_ips = ["localhost"], ["127.0.0.1"]
-        sans = _build_sans(tls_dns, tls_ips)  # valida já, antes de criar o que quer que seja
         now = now or _now()
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         os.chmod(directory, 0o700)
         p = {name: directory / name for name in (
-            ROOT_KEY_FILE, ROOT_CERT_FILE, ISSUING_KEY_FILE, ISSUING_CERT_FILE,
-            TLS_KEY_FILE, TLS_CERT_FILE, STATE_FILE)}
+            ROOT_KEY_FILE, ROOT_CERT_FILE, ISSUING_KEY_FILE, ISSUING_CERT_FILE, STATE_FILE)}
         has = {name: path.exists() for name, path in p.items()}
 
         # Pares chave/certificado: só a chave da raiz pode faltar (raiz retirada para offline).
         if has[ROOT_KEY_FILE] and not has[ROOT_CERT_FILE]:
             raise CAError("Estado inconsistente: existe root.key.pem sem root.cert.pem.")
-        for k, c in ((ISSUING_KEY_FILE, ISSUING_CERT_FILE), (TLS_KEY_FILE, TLS_CERT_FILE)):
-            if has[k] != has[c]:
-                raise CAError(f"Estado inconsistente: {k} e {c} têm de existir os dois ou nenhum.")
+        if has[ISSUING_KEY_FILE] != has[ISSUING_CERT_FILE]:
+            raise CAError(f"Estado inconsistente: {ISSUING_KEY_FILE} e {ISSUING_CERT_FILE} "
+                          "têm de existir os dois ou nenhum.")
 
         # 1. Raiz
         if not has[ROOT_CERT_FILE]:
@@ -521,7 +469,7 @@ class CertificateAuthority:
 
         # 2. Intermédia
         if not has[ISSUING_CERT_FILE]:
-            issued = [s for s, info in state["issued"].items() if info.get("kind") != TLS_KIND]
+            issued = list(state["issued"])
             if issued:
                 raise CAError(
                     f"Falta a intermédia mas já foram emitidos {len(issued)} certificados: "
@@ -547,30 +495,7 @@ class CertificateAuthority:
                 raise CAError("issuing.key.pem não corresponde a issuing.cert.pem.")
         _check_valid(issuing_cert, "O certificado da intermédia", now)
 
-        ca = cls(directory, issuing_key, issuing_cert, root_cert, state)
-
-        # 3. Certificado TLS da própria CA
-        reissue = not has[TLS_CERT_FILE]
-        if not reissue:
-            tls_cert = _read_cert(p[TLS_CERT_FILE])
-            tls_key = _read_key(p[TLS_KEY_FILE], passphrase)
-            if not _key_matches(tls_key, tls_cert):
-                raise CAError("tls.key.pem não corresponde a tls.cert.pem.")
-            try:
-                tls_cert.verify_directly_issued_by(issuing_cert)
-                reissue = now > tls_cert.not_valid_after_utc
-            except (ValueError, TypeError, InvalidSignature):
-                reissue = True  # emitido por uma intermédia anterior
-        if reissue:
-            tls_key, csr = generate_csr("ca")
-            tls_cert = ca._issue(
-                csr, "ca", TLS_KIND, "servers", ca._signature_only_usage(),
-                [(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False),
-                 (x509.SubjectAlternativeName(sans), False)],
-                LEAF_VALIDITY_DAYS, now)
-            _write_key(p[TLS_KEY_FILE], tls_key, passphrase)
-            _write_cert(p[TLS_CERT_FILE], tls_cert)
-        return ca
+        return cls(directory, issuing_key, issuing_cert, root_cert, state)
 
     def _save(self) -> None:
         """Escrita atómica do estado."""
@@ -642,10 +567,11 @@ class CertificateAuthority:
                           dns_names: list[str] | None = None, ip_addresses: list[str] | None = None,
                           days: int = LEAF_VALIDITY_DAYS, now: Optional[datetime] = None
                           ) -> x509.Certificate:
-        """Certificado TLS de serviço (Kafka, Coordinator, Arbiter, Gateway, TLS da TSA).
+        """Certificado de serviço (Coordinator, Arbiter, Gateway).
 
-        Serve de servidor e de cliente TLS (serverAuth + clientAuth): os serviços também se
-        ligam uns aos outros por mTLS. Nunca passa por membro (OU=servers). SAN decidido pela CA.
+        A chave assina os pedidos do serviço (à CA e às outras entidades). EKU serverAuth +
+        clientAuth (o verificador de cliente da biblioteca exige clientAuth e SAN). Nunca passa
+        por membro (OU=servers). CN e SAN decididos pela CA, nunca pelo CSR.
         """
         sans = _build_sans(dns_names, ip_addresses)
         return self._issue(
@@ -671,7 +597,7 @@ class CertificateAuthority:
     def issue_member_cert(self, csr: x509.CertificateSigningRequest, member_id: str,
                           days: int = LEAF_VALIDITY_DAYS, now: Optional[datetime] = None
                           ) -> x509.Certificate:
-        """Certificado de login de um membro (mTLS com o Coordinator, o Arbiter e o Kafka).
+        """Certificado de login de um membro (pedidos assinados ao Coordinator e ao Arbiter).
 
         O CN é o member_id escolhido pelo Coordinator, nunca o do CSR, repetido no SAN como
         `urn:fed:member:<member_id>`. Serve só para login:
@@ -693,7 +619,7 @@ class CertificateAuthority:
     # revogação e CRL
 
     def issued_kind(self, serial: int) -> Optional[str]:
-        """Tipo ("member", "server", "tsa", "ca-tls") de um serial emitido, ou None."""
+        """Tipo ("member", "server", "tsa") de um serial emitido, ou None."""
         info = self._state["issued"].get(serial_to_hex(serial))
         return info["kind"] if info else None
 
