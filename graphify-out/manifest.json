@@ -90,9 +90,9 @@
     "semantic_hash": ""
   },
   "requirements.txt": {
-    "mtime": 1796058654.9334295,
-    "seen": 1796058713.215214,
-    "ast_hash": "56061192ff49ba9331f6ad4dadad0ec5",
+    "mtime": 1796423165.791069,
+    "seen": 1796428184.0183702,
+    "ast_hash": "b2d3979fdc12d776024a8a6dfbffc8ac",
     "semantic_hash": ""
   },
   "src/ca/service.py": {
@@ -159,6 +159,36 @@
     "mtime": 1796317627.4718547,
     "seen": 1796331579.5324612,
     "ast_hash": "3437f5da55d350e628ab4e883260fffd",
+    "semantic_hash": ""
+  },
+  "src/coordinator/__init__.py": {
+    "mtime": 1796400665.429963,
+    "seen": 1796409371.702834,
+    "ast_hash": "d41d8cd98f00b204e9800998ecf8427e",
+    "semantic_hash": ""
+  },
+  "src/coordinator/keys.py": {
+    "mtime": 1796409261.91713,
+    "seen": 1796409371.7028348,
+    "ast_hash": "77743bfe1a28fb099817eef9ba8c5876",
+    "semantic_hash": ""
+  },
+  "tests/test_coordinator_keys.py": {
+    "mtime": 1796407764.6009183,
+    "seen": 1796409371.702841,
+    "ast_hash": "4d5bd3b025d76758f1ff775dc875c306",
+    "semantic_hash": ""
+  },
+  "src/coordinator/db.py": {
+    "mtime": 1796427448.1238868,
+    "seen": 1796428184.018034,
+    "ast_hash": "93130d63e7435e02c1dd1ab8e16e6c15",
+    "semantic_hash": ""
+  },
+  "tests/test_coordinator_db.py": {
+    "mtime": 1796427882.670394,
+    "seen": 1796428184.018208,
+    "ast_hash": "b1eec7cf2e7ae1048e72492a326e4a15",
     "semantic_hash": ""
   }
 }
